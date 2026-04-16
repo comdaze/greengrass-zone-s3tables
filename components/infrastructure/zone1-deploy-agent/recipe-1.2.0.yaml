@@ -1,0 +1,11 @@
+---
+RecipeFormatVersion: '2020-01-25'
+ComponentName: com.example.Zone1DeployAgent
+ComponentVersion: '1.2.0'
+ComponentDescription: 'Zone1 auto-deploy agent with status reporting'
+ComponentPublisher: System
+Manifests:
+  - Platform:
+      os: linux
+    Lifecycle:
+      Run: python3 -u {artifacts:path}/zone1-deploy-agent-1.2.0.py

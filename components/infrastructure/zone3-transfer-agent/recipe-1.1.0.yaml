@@ -1,0 +1,23 @@
+---
+RecipeFormatVersion: '2020-01-25'
+ComponentName: com.example.Zone3TransferAgent
+ComponentVersion: '1.1.0'
+ComponentDescription: 'Auto-transfer agent with reverse status sync'
+ComponentPublisher: System
+ComponentConfiguration:
+  DefaultConfiguration:
+    accessControl:
+      aws.greengrass.ipc.mqttproxy:
+        com.example.Zone3TransferAgent:mqttproxy:1:
+          policyDescription: Allow publishing deploy status to cloud
+          operations:
+            - aws.greengrass#PublishToIoTCore
+          resources:
+            - greengrass/inner-zone/deploy-status
+Manifests:
+  - Platform:
+      os: linux
+    Lifecycle:
+      Run: python3 -u {artifacts:path}/zone3-transfer-agent-1.1.0.py
+    Artifacts:
+      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone3TransferAgent/1.1.0/zone3-transfer-agent-1.1.0.py

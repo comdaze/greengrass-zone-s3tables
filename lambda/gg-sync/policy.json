@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["greengrass:ListInstalledComponents"],
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["iot:UpdateThingShadow", "iot:GetThingShadow"],
+      "Resource": "arn:aws-cn:iot:cn-north-1:456370280007:thing/Zone1Core"
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+      "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+---
+RecipeFormatVersion: '2020-01-25'
+ComponentName: com.example.Zone1DeployAgent
+ComponentVersion: '1.1.0'
+ComponentDescription: 'Zone1 auto-deploy agent - monitors /tmp/incoming and deploys via greengrass-cli'
+ComponentPublisher: System
+ComponentConfiguration:
+  DefaultConfiguration:
+    accessControl:
+      aws.greengrass.ipc.mqttproxy:
+        com.example.Zone1DeployAgent:cli:1:
+          policyDescription: Allow CLI access
+          operations:
+            - '*'
+          resources:
+            - '*'
+Manifests:
+  - Platform:
+      os: linux
+    Lifecycle:
+      Run: python3 -u {artifacts:path}/zone1-deploy-agent-1.1.0.py
+    Artifacts:
+      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone1DeployAgent/1.1.0/zone1-deploy-agent-1.1.0.py
