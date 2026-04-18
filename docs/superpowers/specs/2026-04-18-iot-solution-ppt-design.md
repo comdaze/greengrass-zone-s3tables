@@ -36,7 +36,7 @@
 - Greengrass 核心能力：离线自治、组件化架构、本地 IPC、设备分组管理
 
 ### 5. 端到端架构总览（1页）
-- Mermaid 架构图：传感器 → 边缘网关(一区/三区) → IoT Core → 云端服务(OTA/设备管理/数据分析) → 业务应用
+- draw.io 架构图（AWS 官方图标）：传感器 → 边缘网关(一区/三区) → IoT Core → 云端服务(OTA/设备管理/数据分析) → 业务应用
 
 ### 6. 边缘层深入（3页）
 - 第1页：三区网关 — Greengrass Nucleus + 云端连接 + Transfer Agent
@@ -45,7 +45,7 @@
 
 ### 7. 跨区部署机制（2页）
 - 第1页：部署流程 — Cloud → S3 → Zone3 Greengrass → SCP staging → Zone1 本地部署
-- 第2页：Mermaid 时序图 — 完整部署链路（含 staging 目录、权限处理、marker 机制）
+- 第2页：draw.io 时序图 — 完整部署链路（含 staging 目录、权限处理、marker 机制）
 
 ### 8. 状态同步机制（2页）
 - 第1页：方案一 — 云端镜像（EventBridge 定时触发 + Lambda 查询 Zone3 组件列表 → 更新 Zone1 Thing Shadow）
@@ -131,22 +131,25 @@
 
 ## 图表清单
 
-所有图表使用 Mermaid 语法：
+所有架构图和流程图使用 **draw.io**（jgraph/drawio-mcp 官方 MCP），支持 AWS 官方架构图标（IoT Core、Greengrass、Lambda、S3、CloudWatch 等 10,000+ 形状库）：
 
-| 图表 | 所在章节 | 类型 | 版本 |
+| 图表 | 所在章节 | 说明 | 版本 |
 |------|---------|------|------|
-| 端到端架构图 | 技术版§5, 业务版§4 | graph TD | 两版不同详细程度 |
-| 跨区部署时序图 | 技术版§7 | sequenceDiagram | 仅技术版 |
-| 状态同步流程图 | 技术版§8 | sequenceDiagram | 仅技术版 |
-| OTA 升级流程图 | 技术版§10 | flowchart | 仅技术版 |
-| 数据分析管道图 | 技术版§12 | graph LR | 仅技术版 |
+| 端到端架构图 | 技术版§5, 业务版§4 | AWS 服务图标 + 边缘/云端拓扑 | 两版不同详细程度 |
+| 跨区部署时序图 | 技术版§7 | Cloud → Zone3 → Zone1 部署链路 | 仅技术版 |
+| 状态同步流程图 | 技术版§8 | 双方案对比：镜像 vs 真实上报 | 仅技术版 |
+| OTA 升级流程图 | 技术版§10 | 组件级远程升级全流程 | 仅技术版 |
+| 数据分析管道图 | 技术版§12 | 边缘采集 → IoT Core → 分析服务 | 仅技术版 |
 
 ## 技术实现
 
 ### 工具链
 1. Markdown (Marp 格式) — 内容编写与确认
 2. python-pptx — 转换为 PPTX 文件
-3. Mermaid — 图表渲染
+3. **draw.io** (jgraph/drawio-mcp) — 架构图与流程图生成，支持 AWS 官方图标
+   - Skill + CLI：`~/.claude/skills/drawio/SKILL.md`（生成 .drawio 文件）
+   - MCP Tool Server：`@drawio/mcp`（浏览器预览）
+   - draw.io Desktop CLI：导出 PNG/SVG 用于嵌入 PPT
 
 ### 文件结构
 ```
@@ -158,7 +161,15 @@ docs/ppt/
 │   ├── business-slides.md         # 业务简版 Marp Markdown
 │   └── business-slides.pptx       # 业务简版 PPTX
 └── assets/
-    └── diagrams/                  # Mermaid 渲染的图片（如需要）
+    └── diagrams/                  # draw.io 生成的架构图（.drawio + .drawio.png）
+        ├── e2e-architecture.drawio
+        ├── e2e-architecture.drawio.png
+        ├── e2e-architecture-simple.drawio      # 业务版简化架构图
+        ├── e2e-architecture-simple.drawio.png
+        ├── cross-zone-deploy.drawio
+        ├── status-sync.drawio
+        ├── ota-upgrade.drawio
+        └── data-pipeline.drawio
 ```
 
 ## 设计决策
@@ -166,4 +177,4 @@ docs/ppt/
 1. **金风作为案例而非主线** — 突出方案通用性，金风仅作为行业验证
 2. **OTA/设备管理/数据分析为核心能力** — 非未来规划，是方案的核心优势，支撑远程运维价值主张
 3. **两版本复用同一叙事线** — 问题驱动型结构，技术版加深度，业务版保持高层视角
-4. **Mermaid 图表** — 版本可控、可编辑、易于迭代
+4. **draw.io 替代 Mermaid** — 使用 AWS 官方架构图标，PPT 更专业；.drawio 文件可版本控制、可编辑
