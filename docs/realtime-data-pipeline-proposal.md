@@ -1652,6 +1652,9 @@ python3 scripts/windpower-simulator.py --publish
 
 # 指定 region
 python3 scripts/windpower-simulator.py --publish cn-north-1
+
+# 模式 3：后台持续运行（适合长时间压测或演示）
+AWS_PROFILE=bjs nohup python3 scripts/windpower-simulator.py --publish &
 ```
 
 ### 9.2 前置条件
