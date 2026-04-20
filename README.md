@@ -18,51 +18,70 @@ greengrass-zone-deployment/
 ├── components/
 │   ├── infrastructure/
 │   │   ├── zone3-transfer-agent/      # 三区：自动传输 + 反向状态读取
-│   │   └── zone1-deploy-agent/        # 一区：自动部署 + 状态写入
+│   │   ├── zone1-deploy-agent/        # 一区：自动部署 + 状态写入
+│   │   ├── data-collector-agent/      # 三区：数据上行（SSH读一区→MQTT→IoT Core）
+│   │   └── control-agent/             # 三区：控制下发（IoT Core→SSH→一区）
 │   └── business/
+│       ├── sensor-collector/          # 一区：传感器采集（Modbus/IEC104→SQLite→outbox）
 │       ├── component1/                # 业务组件示例
 │       ├── component2/
 │       └── component3/
 ├── lambda/
 │   ├── gg-sync/                       # 方案一：云端镜像同步 Lambda
-│   └── gg-status/                     # 方案二：真实状态回传 Lambda
+│   ├── gg-status/                     # 方案二：真实状态回传 Lambda
+│   ├── alarm-processor/               # 场站告警处理 Lambda
+│   └── ess-auto-dispatch/             # 储能自动调度 Lambda
+├── scripts/
+│   └── windpower-simulator.py         # 场站数据模拟器
 └── docs/
-    └── cross-zone-component-sync-proposal.md
+    ├── cross-zone-component-sync-proposal.md
+    ├── realtime-data-pipeline-proposal.md   # 实时数据管道方案
+    └── genai-scenarios.md
 ```
 
 ## 架构
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                    AWS 云端                           │
-│                                                     │
-│  IoT Core ──→ Thing Group 部署 ──→ 三区 Core        │
-│                                                     │
-│  EventBridge ──→ SyncLambda ──→ Zone1Core Shadow    │
-│  IoT Rule ──→ StatusLambda ──→ Zone1Core Shadow     │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                         AWS 云端                                  │
+│                                                                  │
+│  IoT Core ──→ Thing Group 部署 ──→ 三区 Core                     │
+│  IoT Core ←── MQTT 遥测数据 ←── 三区 DataCollectorAgent          │
+│  IoT Core ──→ 控制指令 ──→ 三区 ControlAgent ──→ 一区            │
+│                                                                  │
+│  IoT Rule ──→ Kinesis ──→ Firehose ──→ S3 Tables (Iceberg)      │
+│  Athena (SQL查询) ──→ QuickSight (仪表盘/地图)                    │
+│                                                                  │
+│  EventBridge ──→ SyncLambda ──→ Zone1Core Shadow                 │
+│  IoT Rule ──→ StatusLambda ──→ Zone1Core Shadow                  │
+│  IoT Rule ──→ AlarmLambda ──→ SNS 告警通知                       │
+│  EventBridge ──→ ESSDispatchLambda ──→ 储能调度指令               │
+└──────────────────────────────────────────────────────────────────┘
                         │
           Thing Group 部署 (自动下载 S3 artifact)
                         ↓
-┌─────────────────────────────────────────────────────┐
-│              三区 (联网)                              │
-│                                                     │
-│  Greengrass Core (Zone3ProxyDevice)                 │
-│  ├── TransferAgent: 检测新组件 → SCP 到一区          │
-│  │   └── 反向: SSH 读一区状态 → MQTT 上报云端        │
-│  └── 业务组件 (运行中)                               │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│              三区 (联网)                                          │
+│                                                                  │
+│  Greengrass Core (Zone3ProxyDevice)                              │
+│  ├── TransferAgent: 检测新组件 → SCP 到一区                       │
+│  │   └── 反向: SSH 读一区状态 → MQTT 上报云端                     │
+│  ├── DataCollectorAgent: SSH 读一区数据 → MQTT 发布到 IoT Core    │
+│  ├── ControlAgent: 订阅 IoT Core 控制指令 → SSH 转发到一区        │
+│  └── 业务组件 (运行中)                                            │
+└──────────────────────────────────────────────────────────────────┘
                         │
               SSH/SCP 单向 (三区 → 一区)
                         ↓
-┌─────────────────────────────────────────────────────┐
-│              一区 (离线)                              │
-│                                                     │
-│  Greengrass Core (Zone1Core)                        │
-│  ├── DeployAgent: 检测新文件 → greengrass-cli 部署   │
-│  │   └── 部署后写 status.json 供三区读取             │
-│  └── 业务组件 (增量热更新)                            │
-└─────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│              一区 (离线)                                          │
+│                                                                  │
+│  Greengrass Core (Zone1Core)                                     │
+│  ├── DeployAgent: 检测新文件 → greengrass-cli 部署                │
+│  │   └── 部署后写 status.json 供三区读取                          │
+│  ├── SensorCollector: Modbus/IEC104 采集 → SQLite → outbox       │
+│  └── 业务组件 (增量热更新)                                        │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 ## 实际环境
@@ -157,6 +176,27 @@ sudo tail -50 /greengrass/v2/logs/com.example.DeployAgent.log
 ## 适用场景
 
 军工涉密网络、金融核心业务区隔离、政府内外网隔离、工业 OT 网络隔离、离线边缘节点
+
+## 实时数据管道
+
+📄 **[实时数据管道方案](docs/realtime-data-pipeline-proposal.md)** — 边缘采集 → 云端分析可视化 + 控制指令下发
+
+基于 IoT Core → Kinesis → Firehose → S3 Tables (Iceberg) → Athena → QuickSight 构建端到端数据管道，支持：
+
+- 风机/储能/并网数据实时采集与上行
+- S3 Tables (Apache Iceberg) 高性能分析存储
+- QuickSight 地理空间仪表盘（场站总览、风机监控、储能监控）
+- 云端控制指令下发到边缘设备
+- 告警自动检测与 SNS 通知
+- 储能峰谷调度自动化
+
+```bash
+# 模拟场站数据（打印样例）
+python3 scripts/windpower-simulator.py
+
+# 持续发布到 IoT Core
+python3 scripts/windpower-simulator.py --publish cn-north-1
+```
 
 ## 许可证
 

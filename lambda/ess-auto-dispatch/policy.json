@@ -1,0 +1,20 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "iot:Publish",
+      "Resource": "arn:aws-cn:iot:cn-north-1:*:topic/windpower/site/*/ess/*/control"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iot-data:GetThingShadow",
+      "Resource": "arn:aws-cn:iot:cn-north-1:*:thing/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "logs:*",
+      "Resource": "*"
+    }
+  ]
+}

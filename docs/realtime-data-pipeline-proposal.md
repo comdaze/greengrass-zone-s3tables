@@ -17,14 +17,14 @@
     ↓ MQTT
 AWS IoT Core
     ↓ IoT Rule
-Kinesis Data Streams（实时缓冲）
-    ↓
-Data Firehose（格式转换 JSON→Iceberg/Parquet）
+Lambda（PyIceberg 写入 Iceberg 格式）
     ↓
 S3 Tables（Apache Iceberg 高性能分析存储）
     ↓
 Athena（SQL 查询）+ QuickSight（可视化仪表盘）
 ```
+
+> **架构说明**：cn-north-1 不支持 Firehose Iceberg 目标，因此使用 IoT Rule → Lambda → S3 Tables 架构，通过 PyIceberg REST catalog 直接写入 Iceberg 表。
 
 同时支持云端下发控制指令到边缘设备。
 
@@ -40,7 +40,7 @@ Athena（SQL 查询）+ QuickSight（可视化仪表盘）
 │ 组件部署管道         │            │ 数据分析管道                  │
 │                     │            │                              │
 │ Cloud → Zone3 → Zone1│            │ 传感器 → Edge → IoT Core     │
-│ (OTA 远程升级)       │            │ → Kinesis → Firehose         │
+│ (OTA 远程升级)       │            │ → Lambda (PyIceberg)         │
 │                     │            │ → S3 Tables → Athena         │
 │ 状态同步管道         │            │ → QuickSight                 │
 │ Zone1 → Zone3 → Cloud│            │                              │
@@ -60,12 +60,12 @@ Athena（SQL 查询）+ QuickSight（可视化仪表盘）
 ┌──────────────────────────────────────────────────────────────────────────┐
 │                          AWS Cloud (cn-north-1)                          │
 │                                                                          │
-│  ┌──────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐  │
-│  │ IoT Core │──→│ Kinesis Data │──→│    Data      │──→│  S3 Tables   │  │
-│  │          │   │   Streams    │   │  Firehose    │   │  (Iceberg)   │  │
-│  │ MQTT路由  │   │ 实时缓冲     │   │ JSON→Parquet │   │ 高性能分析    │  │
-│  │ 规则引擎  │   │ 高吞吐       │   │ 自动交付     │   │ 存储         │  │
-│  └────┬─────┘   └──────────────┘   └──────────────┘   └──────┬───────┘  │
+│  ┌──────────┐   ┌──────────────┐   ┌──────────────┐                    │
+│  │ IoT Core │──→│   Lambda     │──→│  S3 Tables   │                    │
+│  │          │   │  (PyIceberg) │   │  (Iceberg)   │                    │
+│  │ MQTT路由  │   │ IoT消息→     │   │ 高性能分析    │                    │
+│  │ 规则引擎  │   │ Iceberg写入  │   │ 存储         │                    │
+│  └────┬─────┘   └──────────────┘   └──────┬───────┘                    │
 │       │                                                       │          │
 │       │  ┌──────────────┐   ┌──────────────┐   ┌─────────────┴──────┐  │
 │       │  │ Thing Shadow │   │   Athena     │   │   QuickSight       │  │
@@ -128,9 +128,8 @@ Athena（SQL 查询）+ QuickSight（可视化仪表盘）
     ──SSH/SCP──→ Zone3 DataCollectorAgent
     → 边缘预处理（聚合/过滤）
     ──MQTT──→ IoT Core
-    ──IoT Rule──→ Kinesis Data Streams
-    → Data Firehose (JSON→Iceberg)
-    → S3 Tables
+    ──IoT Rule──→ Lambda (PyIceberg)
+    → S3 Tables (Iceberg)
     → Athena SQL 查询
     → QuickSight 仪表盘
 ```
@@ -521,100 +520,203 @@ for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
 done
 ```
 
-### 5.4 Step 4：创建 Kinesis Data Streams
+### 5.4 Step 4：创建 Lambda 函数写入 S3 Tables
+
+> **架构变更**：由于 cn-north-1 不支持 Firehose Iceberg 目标（`Firehose with Iceberg as destination is not available in the current region`），改用 **IoT Rule → Lambda → S3 Tables (PyIceberg)** 架构，去掉 Kinesis Data Streams 和 Data Firehose。
+
+#### 5.4.1 创建 Lambda Layer（PyIceberg + PyArrow）
 
 ```bash
-# 风机数据流
-aws kinesis create-stream --region cn-north-1 \
-  --stream-name kds_turbine_telemetry \
-  --stream-mode-details StreamMode=PROVISIONED \
-  --shard-count 2
+# 下载 Linux x86_64 wheels
+mkdir -p /tmp/lambda-layer/python
+pip install --platform manylinux2014_x86_64 --only-binary=:all: --implementation cp \
+  --python-version 3.12 --target /tmp/lambda-layer/python \
+  "pyiceberg[s3tables,pyarrow]"
 
-# 储能数据流
-aws kinesis create-stream --region cn-north-1 \
-  --stream-name kds_ess_telemetry \
-  --stream-mode-details StreamMode=PROVISIONED \
-  --shard-count 1
+# 清理不需要的文件
+find /tmp/lambda-layer/python -name "*.pyc" -delete
+find /tmp/lambda-layer/python -name "__pycache__" -type d -exec rm -rf {} +
+find /tmp/lambda-layer/python -name "*.dist-info" -type d -exec rm -rf {} +
 
-# 并网数据流
-aws kinesis create-stream --region cn-north-1 \
-  --stream-name kds_grid_telemetry \
-  --stream-mode-details StreamMode=PROVISIONED \
-  --shard-count 1
+# 打包（~66MB zip, ~228MB 解压）
+cd /tmp/lambda-layer && zip -r9 layer-pyiceberg.zip python
+
+# 上传到 S3（超过 50MB 不能直接上传）
+aws s3 cp layer-pyiceberg.zip s3://{ERROR_BUCKET}/lambda-layers/layer-pyiceberg.zip
+
+# 发布 Layer
+aws lambda publish-layer-version --region cn-north-1 \
+  --layer-name pyiceberg-s3tables \
+  --description "PyIceberg + PyArrow for S3 Tables Iceberg writes" \
+  --compatible-runtimes python3.12 \
+  --compatible-architectures x86_64 \
+  --content S3Bucket={ERROR_BUCKET},S3Key=lambda-layers/layer-pyiceberg.zip
 ```
 
-### 5.5 Step 5：创建 Data Firehose 交付流
-
-在 Data Firehose 控制台创建三个交付流：
-
-| Firehose Stream | Source | Destination Table | Kinesis Stream |
-|----------------|--------|-------------------|----------------|
-| firehose_turbine | kds_turbine_telemetry | turbine_telemetry | kds_turbine_telemetry |
-| firehose_ess | kds_ess_telemetry | ess_telemetry | kds_ess_telemetry |
-| firehose_grid | kds_grid_telemetry | grid_telemetry | kds_grid_telemetry |
-
-每个 Firehose 的 Destination settings：
-- Source: Amazon Kinesis Data Streams
-- Destination: Apache Iceberg Tables
-- Unique key 配置示例（以风机为例）：
-
-```json
-[{
-  "DestinationTableName": "turbine_telemetry",
-  "DestinationDatabaseName": "telemetry",
-  "S3ErrorOutputPrefix": "s3error/turbine/"
-}]
-```
-
-### 5.6 Step 6：创建 IoT Core 规则
+#### 5.4.2 创建 Lambda 执行角色
 
 ```bash
-# 风机遥测 → Kinesis
+aws iam create-role --region cn-north-1 \
+  --role-name role_lambda_s3tables_writer \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "lambda.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }'
+
+aws iam put-role-policy \
+  --role-name role_lambda_s3tables_writer \
+  --policy-name S3TablesWriterPolicy \
+  --policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "S3TablesAccess",
+        "Effect": "Allow",
+        "Action": ["s3tables:*"],
+        "Resource": "*"
+      },
+      {
+        "Sid": "S3DataAccess",
+        "Effect": "Allow",
+        "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+                   "s3:ListBucket", "s3:GetBucketLocation",
+                   "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"],
+        "Resource": "*"
+      },
+      {
+        "Sid": "GlueCatalog",
+        "Effect": "Allow",
+        "Action": ["glue:GetTable", "glue:GetDatabase", "glue:UpdateTable",
+                   "glue:GetCatalog", "glue:GetDatabases"],
+        "Resource": [
+          "arn:aws-cn:glue:cn-north-1:{ACCOUNT_ID}:catalog",
+          "arn:aws-cn:glue:cn-north-1:{ACCOUNT_ID}:catalog/s3tablescatalog/*",
+          "arn:aws-cn:glue:cn-north-1:{ACCOUNT_ID}:catalog/s3tablescatalog",
+          "arn:aws-cn:glue:cn-north-1:{ACCOUNT_ID}:database/*",
+          "arn:aws-cn:glue:cn-north-1:{ACCOUNT_ID}:table/*/*"
+        ]
+      },
+      {
+        "Sid": "LakeFormation",
+        "Effect": "Allow",
+        "Action": ["lakeformation:GetDataAccess"],
+        "Resource": "*"
+      },
+      {
+        "Sid": "CloudWatchLogs",
+        "Effect": "Allow",
+        "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+        "Resource": "arn:aws-cn:logs:cn-north-1:{ACCOUNT_ID}:*"
+      }
+    ]
+  }'
+```
+
+授权 Lake Formation：
+
+```bash
+# 授权数据库
+aws lakeformation grant-permissions --region cn-north-1 \
+  --principal DataLakePrincipalIdentifier=arn:aws-cn:iam::{ACCOUNT_ID}:role/role_lambda_s3tables_writer \
+  --permissions ALL \
+  --resource '{
+    "Database": {
+      "CatalogId": "{ACCOUNT_ID}:s3tablescatalog/windpower-data",
+      "Name": "telemetry"
+    }
+  }'
+
+# 授权各表
+for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
+  aws lakeformation grant-permissions --region cn-north-1 \
+    --principal DataLakePrincipalIdentifier=arn:aws-cn:iam::{ACCOUNT_ID}:role/role_lambda_s3tables_writer \
+    --permissions ALL \
+    --resource "{
+      \"Table\": {
+        \"CatalogId\": \"{ACCOUNT_ID}:s3tablescatalog/windpower-data\",
+        \"DatabaseName\": \"telemetry\",
+        \"Name\": \"${TABLE}\"
+      }
+    }"
+done
+```
+
+#### 5.4.3 部署 Lambda 函数
+
+Lambda 函数代码见 `lambda/s3tables-writer/index.py`，核心逻辑：
+- 通过 PyIceberg REST catalog 连接 S3 Tables
+- 根据 `device_type` 字段路由到对应 Iceberg 表
+- 将 IoT 消息转为 Arrow Table 后 append 到 Iceberg 表
+
+```bash
+cd lambda/s3tables-writer && zip -j /tmp/s3tables-writer.zip index.py
+
+aws lambda create-function --region cn-north-1 \
+  --function-name s3tables-writer \
+  --runtime python3.12 \
+  --architectures x86_64 \
+  --handler index.handler \
+  --role arn:aws-cn:iam::{ACCOUNT_ID}:role/role_lambda_s3tables_writer \
+  --zip-file fileb:///tmp/s3tables-writer.zip \
+  --layers "arn:aws-cn:lambda:cn-north-1:{ACCOUNT_ID}:layer:pyiceberg-s3tables:1" \
+  --timeout 30 \
+  --memory-size 256 \
+  --environment "Variables={TABLE_BUCKET_ARN=arn:aws-cn:s3tables:cn-north-1:{ACCOUNT_ID}:bucket/windpower-data,NAMESPACE=telemetry}"
+```
+
+### 5.5 Step 5：创建 IoT Core 规则
+
+IoT Rule 直接调用 Lambda（不经过 Kinesis），Lambda 根据 `device_type` 自动路由到对应 S3 Tables 表。
+
+```bash
+# 添加 Lambda 调用权限
+for RULE in rule_turbine_to_s3tables rule_ess_to_s3tables rule_grid_to_s3tables; do
+  aws lambda add-permission --region cn-north-1 \
+    --function-name s3tables-writer \
+    --statement-id "$RULE" \
+    --action lambda:InvokeFunction \
+    --principal iot.amazonaws.com \
+    --source-arn "arn:aws-cn:iot:cn-north-1:{ACCOUNT_ID}:rule/$RULE"
+done
+
+# 风机遥测 → Lambda → S3 Tables
 aws iot create-topic-rule --region cn-north-1 \
-  --rule-name rule_turbine_to_kds \
+  --rule-name rule_turbine_to_s3tables \
   --topic-rule-payload '{
     "sql": "SELECT * FROM '\''windpower/site/+/turbine/+/telemetry'\''",
     "actions": [{
-      "kinesis": {
-        "streamName": "kds_turbine_telemetry",
-        "partitionKey": "${device_id}",
-        "roleArn": "arn:aws-cn:iam::{ACCOUNT_ID}:role/role_iotrule_kds"
+      "lambda": {
+        "functionArn": "arn:aws-cn:lambda:cn-north-1:{ACCOUNT_ID}:function:s3tables-writer"
       }
     }],
-    "errorAction": {
-      "republish": {
-        "topic": "windpower/error",
-        "roleArn": "arn:aws-cn:iam::{ACCOUNT_ID}:role/role_iotrule_republish"
-      }
-    },
     "ruleDisabled": false
   }'
 
-# 储能遥测 → Kinesis
+# 储能遥测 → Lambda → S3 Tables
 aws iot create-topic-rule --region cn-north-1 \
-  --rule-name rule_ess_to_kds \
+  --rule-name rule_ess_to_s3tables \
   --topic-rule-payload '{
     "sql": "SELECT * FROM '\''windpower/site/+/ess/+/telemetry'\''",
     "actions": [{
-      "kinesis": {
-        "streamName": "kds_ess_telemetry",
-        "partitionKey": "${device_id}",
-        "roleArn": "arn:aws-cn:iam::{ACCOUNT_ID}:role/role_iotrule_kds"
+      "lambda": {
+        "functionArn": "arn:aws-cn:lambda:cn-north-1:{ACCOUNT_ID}:function:s3tables-writer"
       }
     }],
     "ruleDisabled": false
   }'
 
-# 并网数据 → Kinesis
+# 并网数据 → Lambda → S3 Tables
 aws iot create-topic-rule --region cn-north-1 \
-  --rule-name rule_grid_to_kds \
+  --rule-name rule_grid_to_s3tables \
   --topic-rule-payload '{
     "sql": "SELECT * FROM '\''windpower/site/+/grid/telemetry'\''",
     "actions": [{
-      "kinesis": {
-        "streamName": "kds_grid_telemetry",
-        "partitionKey": "${site_id}",
-        "roleArn": "arn:aws-cn:iam::{ACCOUNT_ID}:role/role_iotrule_kds"
+      "lambda": {
+        "functionArn": "arn:aws-cn:lambda:cn-north-1:{ACCOUNT_ID}:function:s3tables-writer"
       }
     }],
     "ruleDisabled": false
@@ -1250,6 +1352,31 @@ Manifests:
 
 ## 7. 云端分析与可视化
 
+### 7.0 Athena 准备工作（已完成）
+
+```bash
+# 创建 Athena 查询结果 S3 存储桶
+aws s3 mb s3://aws-athena-query-results-456370280007-cn-north-1 --region cn-north-1
+
+# 配置 Athena Workgroup 输出位置
+aws athena update-work-group --work-group primary --region cn-north-1 \
+  --configuration-updates '{
+    "ResultConfigurationUpdates": {
+      "OutputLocation": "s3://aws-athena-query-results-456370280007-cn-north-1/"
+    }
+  }'
+
+# 授权 IAM 用户访问 S3 Tables（Lake Formation）
+for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
+  aws lakeformation grant-permissions --region cn-north-1 \
+    --principal '{"DataLakePrincipalIdentifier":"arn:aws-cn:iam::456370280007:user/sean-bjs"}' \
+    --permissions SELECT DESCRIBE \
+    --resource "{\"Table\":{\"CatalogId\":\"456370280007:s3tablescatalog/windpower-data\",\"DatabaseName\":\"telemetry\",\"Name\":\"$TABLE\"}}"
+done
+```
+
+> **注意**：Athena 查询 S3 Tables 需要 Lake Formation 权限，不仅仅是 IAM 权限。必须通过 `lakeformation grant-permissions` 授权。
+
 ### 7.1 Athena 查询示例
 
 ```sql
@@ -1387,233 +1514,178 @@ FROM "s3tablescatalog/windpower-data".telemetry.ess_telemetry
 
 ## 8. 告警与自动控制
 
-### 8.1 告警 Lambda
+### 8.1 告警 Lambda（已部署）
 
-```python
-"""
-alarm-processor Lambda — 处理场站告警
-由 IoT Rule 触发，监听 windpower/site/+/alarm topic
-"""
-import json
-import boto3
-from datetime import datetime
+#### 8.1.1 部署步骤
 
-sns = boto3.client("sns")
-iot = boto3.client("iot-data")
+```bash
+# 1. 创建 SNS Topic
+aws sns create-topic --name windpower-alarms --region cn-north-1
+# → arn:aws-cn:sns:cn-north-1:456370280007:windpower-alarms
 
-ALARM_TOPIC_ARN = "arn:aws-cn:sns:cn-north-1:{ACCOUNT_ID}:windpower-alarms"
+# 2. 创建 IAM Role
+aws iam create-role --role-name role_lambda_alarm_processor \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "lambda.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }'
 
-# 告警规则
-ALARM_RULES = {
-    "bearing_temperature": {"threshold": 80, "level": "P1", "msg": "轴承温度过高"},
-    "nacelle_temperature": {"threshold": 65, "level": "P2", "msg": "机舱温度偏高"},
-    "cell_max_temperature": {"threshold": 45, "level": "P1", "msg": "电池温度过高"},
-    "soc": {"threshold_low": 5, "level": "P1", "msg": "SOC 过低"},
-}
+aws iam put-role-policy --role-name role_lambda_alarm_processor \
+  --policy-name policy_alarm_processor \
+  --policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [
+      {"Effect": "Allow", "Action": "sns:Publish",
+       "Resource": "arn:aws-cn:sns:cn-north-1:456370280007:windpower-alarms"},
+      {"Effect": "Allow", "Action": ["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],
+       "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"}
+    ]
+  }'
 
+# 3. 部署 Lambda（代码见 lambda/alarm-processor/index.py）
+cd lambda/alarm-processor && zip -j /tmp/alarm-processor.zip index.py
+aws lambda create-function \
+  --function-name alarm-processor \
+  --runtime python3.12 \
+  --handler index.lambda_handler \
+  --role arn:aws-cn:iam::456370280007:role/role_lambda_alarm_processor \
+  --zip-file fileb:///tmp/alarm-processor.zip \
+  --timeout 30 --memory-size 128 --region cn-north-1
 
-def lambda_handler(event, context):
-    site_id = event.get("site_id")
-    device_id = event.get("device_id")
-    measurements = event.get("measurements", {})
-    if isinstance(measurements, str):
-        measurements = json.loads(measurements)
+# 4. 授权 IoT 调用 Lambda + 创建 IoT Rule
+aws lambda add-permission --function-name alarm-processor \
+  --statement-id iot-rule-invoke --action lambda:InvokeFunction \
+  --principal iot.amazonaws.com \
+  --source-arn "arn:aws-cn:iot:cn-north-1:456370280007:rule/rule_alarm_processor"
 
-    alarms = []
-    for metric, rule in ALARM_RULES.items():
-        value = measurements.get(metric)
-        if value is None:
-            continue
-        if "threshold" in rule and value > rule["threshold"]:
-            alarms.append({
-                "metric": metric, "value": value,
-                "threshold": rule["threshold"],
-                "level": rule["level"], "msg": rule["msg"]
-            })
-        if "threshold_low" in rule and value < rule["threshold_low"]:
-            alarms.append({
-                "metric": metric, "value": value,
-                "threshold": rule["threshold_low"],
-                "level": rule["level"], "msg": rule["msg"]
-            })
-
-    for alarm in alarms:
-        # 发送 SNS 通知
-        sns.publish(
-            TopicArn=ALARM_TOPIC_ARN,
-            Subject=f"[{alarm['level']}] {site_id}/{device_id} - {alarm['msg']}",
-            Message=json.dumps({
-                "site_id": site_id,
-                "device_id": device_id,
-                "alarm": alarm,
-                "timestamp": datetime.utcnow().isoformat() + "Z"
-            }, ensure_ascii=False)
-        )
-
-    return {"alarms_triggered": len(alarms)}
+aws iot create-topic-rule --rule-name rule_alarm_processor \
+  --topic-rule-payload '{
+    "sql": "SELECT * FROM '\''windpower/site/+/+/+/telemetry'\''",
+    "actions": [{"lambda": {"functionArn": "arn:aws-cn:lambda:cn-north-1:456370280007:function:alarm-processor"}}],
+    "ruleDisabled": false
+  }'
 ```
 
-### 8.2 自动储能调度 Lambda（示例）
+#### 8.1.2 代码逻辑
 
-```python
-"""
-ess-auto-dispatch Lambda — 储能自动调度
-EventBridge 定时触发（每 15 分钟），根据电价和 SOC 自动下发充放电指令
-"""
-import json
-import boto3
-from datetime import datetime
+代码见 `lambda/alarm-processor/index.py`，主要逻辑：
+- 从 IoT 消息中提取 measurements 字段
+- 对比告警规则（轴承温度>80°C、机舱温度>65°C、电池温度>45°C、SOC<5%）
+- 触发告警时发送 SNS 通知
 
-iot = boto3.client("iot-data")
+### 8.2 自动储能调度 Lambda（已部署）
 
-def lambda_handler(event, context):
-    # 读取储能当前状态（从 Thing Shadow）
-    shadow = iot.get_thing_shadow(thingName="Zone3ProxyDevice")
-    state = json.loads(shadow["payload"].read())
+#### 8.2.1 部署步骤
 
-    # 简化的调度逻辑示例
-    current_hour = datetime.utcnow().hour + 8  # UTC+8
-    soc = 50  # 从实际数据获取
+```bash
+# 1. 创建 IAM Role
+aws iam create-role --role-name role_lambda_ess_dispatch \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "lambda.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }'
 
-    if 0 <= current_hour < 7:
-        # 谷电时段 → 充电
-        action = "charge"
-        target_power = 50.0
-    elif 10 <= current_hour < 12 or 18 <= current_hour < 21:
-        # 峰电时段 → 放电
-        action = "discharge"
-        target_power = -80.0
-    else:
-        action = "idle"
-        target_power = 0
+aws iam put-role-policy --role-name role_lambda_ess_dispatch \
+  --policy-name policy_ess_dispatch \
+  --policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [
+      {"Effect": "Allow", "Action": "iot:Publish",
+       "Resource": "arn:aws-cn:iot:cn-north-1:456370280007:topic/windpower/site/*/ess/*/control"},
+      {"Effect": "Allow", "Action": ["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],
+       "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"}
+    ]
+  }'
 
-    if action != "idle":
-        command = {
-            "command_id": f"AUTO-{datetime.utcnow().strftime('%Y%m%d%H%M')}",
-            "site_id": "SITE-HB-001",
-            "device_id": "ESS-001",
-            "device_type": "energy_storage",
-            "action": "set_power",
-            "parameters": {
-                "target_power": target_power,
-                "mode": action,
-                "duration_minutes": 60
-            },
-            "issued_by": "auto_dispatch",
-            "timestamp": datetime.utcnow().isoformat() + "Z"
-        }
+# 2. 部署 Lambda（代码见 lambda/ess-auto-dispatch/index.py）
+cd lambda/ess-auto-dispatch && zip -j /tmp/ess-auto-dispatch.zip index.py
+aws lambda create-function \
+  --function-name ess-auto-dispatch \
+  --runtime python3.12 \
+  --handler index.lambda_handler \
+  --role arn:aws-cn:iam::456370280007:role/role_lambda_ess_dispatch \
+  --zip-file fileb:///tmp/ess-auto-dispatch.zip \
+  --timeout 30 --memory-size 128 --region cn-north-1
 
-        iot.publish(
-            topic="windpower/site/SITE-HB-001/ess/ESS-001/control",
-            payload=json.dumps(command)
-        )
+# 3. 创建 EventBridge 定时规则（每 15 分钟）
+aws events put-rule --name rule_ess_auto_dispatch \
+  --schedule-expression "rate(15 minutes)" --state ENABLED
 
-    return {"action": action, "target_power": target_power}
+aws lambda add-permission --function-name ess-auto-dispatch \
+  --statement-id eventbridge-invoke --action lambda:InvokeFunction \
+  --principal events.amazonaws.com \
+  --source-arn "arn:aws-cn:events:cn-north-1:456370280007:rule/rule_ess_auto_dispatch"
+
+aws events put-targets --rule rule_ess_auto_dispatch \
+  --targets '[{"Id":"ess-auto-dispatch-target","Arn":"arn:aws-cn:lambda:cn-north-1:456370280007:function:ess-auto-dispatch"}]'
 ```
+
+#### 8.2.2 代码逻辑
+
+代码见 `lambda/ess-auto-dispatch/index.py`，主要逻辑：
+- EventBridge 每 15 分钟触发
+- 根据北京时间判断峰谷电时段（00-07 谷电充电，10-12/18-21 峰电放电）
+- 通过 IoT Core MQTT 下发充放电指令
 
 ---
 
-## 9. 数据模拟器（测试用）
+## 9. 数据模拟器（已验证）
 
-用于在没有真实设备时，通过 MQTT Test Client 或脚本模拟数据。
+代码见 `scripts/windpower-simulator.py`，支持两种模式：
 
-```python
-#!/usr/bin/env python3
-"""
-windpower-simulator.py — 场站数据模拟器
-在 IoT Core MQTT Test Client 中测试，或本地运行连接 IoT Core
-"""
-import json
-import random
-import time
-from datetime import datetime, timezone
+### 9.1 使用方法
 
-SITE_ID = "SITE-HB-001"
+```bash
+# 模式 1：打印样例数据（用于 MQTT Test Client 手动发布）
+python3 scripts/windpower-simulator.py
 
+# 模式 2：持续发布到 IoT Core（每 5 秒一批）
+python3 scripts/windpower-simulator.py --publish
 
-def gen_turbine_data(device_id):
-    wind_speed = round(random.uniform(3, 15), 1)
-    # 简化功率曲线：cut-in 3m/s, rated 12m/s at 2000kW
-    if wind_speed < 3:
-        power = 0
-    elif wind_speed < 12:
-        power = round(2000 * ((wind_speed - 3) / 9) ** 3, 1)
-    else:
-        power = 2000.0
-
-    return {
-        "site_id": SITE_ID,
-        "device_id": device_id,
-        "device_type": "wind_turbine",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "location": json.dumps({"latitude": 41.8057 + random.uniform(-0.01, 0.01),
-                                "longitude": 123.4315 + random.uniform(-0.01, 0.01)}),
-        "measurements": json.dumps({
-            "wind_speed": wind_speed,
-            "wind_direction": random.randint(0, 360),
-            "rotor_speed": round(wind_speed * 1.5, 1),
-            "active_power": power,
-            "nacelle_temperature": round(random.uniform(30, 55), 1),
-            "bearing_temperature": round(random.uniform(40, 70), 1),
-            "blade_pitch_angle": round(random.uniform(0, 15), 1),
-        }),
-        "status": "running" if power > 0 else "standby",
-        "alarm_code": None
-    }
-
-
-def gen_ess_data(device_id):
-    soc = round(random.uniform(20, 90), 1)
-    power = round(random.uniform(-100, 100), 1)
-    status = "charging" if power > 0 else "discharging" if power < 0 else "idle"
-
-    return {
-        "site_id": SITE_ID,
-        "device_id": device_id,
-        "device_type": "energy_storage",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "location": json.dumps({"latitude": 41.8060, "longitude": 123.4320}),
-        "measurements": json.dumps({
-            "soc": soc,
-            "soh": round(random.uniform(95, 100), 1),
-            "voltage": round(random.uniform(700, 800), 1),
-            "current": round(power / 0.75, 1),
-            "active_power": power,
-            "cell_max_temperature": round(random.uniform(25, 40), 1),
-            "cell_min_temperature": round(random.uniform(20, 35), 1),
-        }),
-        "status": status,
-        "alarm_code": None
-    }
-
-
-def gen_grid_data():
-    return {
-        "site_id": SITE_ID,
-        "device_id": "GRID-001",
-        "device_type": "grid_meter",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "measurements": json.dumps({
-            "grid_frequency": round(50 + random.uniform(-0.05, 0.05), 3),
-            "active_power_export": round(random.uniform(5000, 20000), 1),
-            "power_factor": round(random.uniform(0.95, 1.0), 3),
-            "daily_energy_export": round(random.uniform(50000, 200000), 1),
-        }),
-        "status": "connected"
-    }
-
-
-if __name__ == "__main__":
-    # 生成样例数据用于 MQTT Test Client 手动发布
-    print("=== 风机数据 (Topic: windpower/site/SITE-HB-001/turbine/WT-001/telemetry) ===")
-    print(json.dumps(gen_turbine_data("WT-001"), indent=2, ensure_ascii=False))
-    print()
-    print("=== 储能数据 (Topic: windpower/site/SITE-HB-001/ess/ESS-001/telemetry) ===")
-    print(json.dumps(gen_ess_data("ESS-001"), indent=2, ensure_ascii=False))
-    print()
-    print("=== 并网数据 (Topic: windpower/site/SITE-HB-001/grid/telemetry) ===")
-    print(json.dumps(gen_grid_data(), indent=2, ensure_ascii=False))
+# 指定 region
+python3 scripts/windpower-simulator.py --publish cn-north-1
 ```
+
+### 9.2 前置条件
+
+```bash
+# IAM 用户需要 IoT publish 权限
+aws iam put-user-policy --user-name sean-bjs \
+  --policy-name policy_iot_publish_simulator \
+  --policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Action": ["iot:Publish", "iot:Connect"],
+      "Resource": "*"
+    }]
+  }'
+```
+
+### 9.3 数据流向
+
+```
+simulator → IoT Core MQTT → IoT Rules (3条 telemetry 规则)
+                                ├→ s3tables-writer Lambda → S3 Tables (Iceberg)
+                                └→ alarm-processor Lambda → SNS (告警通知)
+```
+
+每批发送 5 条消息：3 台风机 (WT-001/002/003) + 1 台储能 (ESS-001) + 1 个并网点 (GRID-001)
+
+### 9.4 模拟器代码概要
+
+代码见 `scripts/windpower-simulator.py`，生成 3 种设备的遥测数据：
+- **wind_turbine**: 风速、功率（简化功率曲线）、温度、转速
+- **energy_storage**: SOC、充放电功率、电压电流、电池温度
+- **grid_meter**: 电网频率、有功功率、功率因数、日发电量
 
 ---
 
@@ -1641,6 +1713,9 @@ greengrass-zone-deployment/
 ├── lambda/
 │   ├── gg-sync/                           # 已有：状态镜像同步
 │   ├── gg-status/                         # 已有：真实状态回传
+│   ├── s3tables-writer/                   # 新增：IoT → S3 Tables 写入
+│   │   ├── index.py
+│   │   └── build-layer.sh
 │   ├── alarm-processor/                   # 新增：告警处理
 │   │   ├── index.py
 │   │   └── policy.json
@@ -1659,18 +1734,18 @@ greengrass-zone-deployment/
 
 ## 11. 实施计划
 
-| 阶段 | 内容 | 预计耗时 | 依赖 |
-|------|------|---------|------|
-| **Phase 1** | S3 Tables + Kinesis + Firehose + IoT Rules 云端管道 | 1 天 | AWS 账号权限 |
-| **Phase 2** | DataCollectorAgent（三区）+ SensorCollector（一区）边缘组件 | 1-2 天 | Phase 1 |
-| **Phase 3** | 数据模拟器验证端到端数据流 | 0.5 天 | Phase 1 |
-| **Phase 4** | Athena 查询 + QuickSight 仪表盘 | 1 天 | Phase 1 数据到达 |
-| **Phase 5** | ControlAgent + 告警 Lambda + 自动调度 | 1-2 天 | Phase 2 |
-| **Phase 6** | 真实设备对接（Modbus/IEC104） | 2-3 天 | 现场设备就绪 |
+| 阶段 | 内容 | 状态 | 依赖 |
+|------|------|------|------|
+| **Phase 1** | S3 Tables + Lambda (PyIceberg) + IoT Rules 云端管道 | ✅ 已完成 | AWS 账号权限 |
+| **Phase 2** | DataCollectorAgent（三区）+ SensorCollector（一区）边缘组件 | 待开始 | Phase 1 |
+| **Phase 3** | 数据模拟器验证端到端数据流 | ✅ 已完成 | Phase 1 |
+| **Phase 4** | Athena 查询验证 + QuickSight 仪表盘 | ⏳ Athena 已验证, QuickSight 待配 | Phase 1 数据到达 |
+| **Phase 5** | 告警 Lambda + 自动调度 Lambda | ✅ 已完成 | Phase 1 |
+| **Phase 6** | 真实设备对接（Modbus/IEC104） | 待开始 | 现场设备就绪 |
 
 ### 关键里程碑
 
-1. **数据到达 S3 Tables** — 模拟器数据通过 MQTT → Kinesis → Firehose → S3 Tables 全链路打通
+1. **数据到达 S3 Tables** — 模拟器数据通过 MQTT → IoT Rule → Lambda (PyIceberg) → S3 Tables 全链路打通
 2. **QuickSight 仪表盘上线** — 场站总览、风机监控、储能监控三个仪表盘可用
 3. **控制指令闭环** — 云端下发控制 → 边缘执行 → 状态回报
 4. **真实设备数据** — 一区 Modbus/IEC104 采集 → 三区上行 → 云端分析
@@ -1700,17 +1775,20 @@ greengrass-zone-deployment/
 | 并网数据 | 10s | ~300B | ~2.6 MB |
 | **合计** | | | **~160 MB/天** |
 
-Kinesis 1 shard 可处理 1MB/s，当前数据量远低于上限。
+Lambda 单次调用处理 1 条消息，并发上限可按需调整。
 
 ### 12.4 成本估算（月度）
 
 | 服务 | 用量 | 月费用（估算） |
 |------|------|--------------|
 | IoT Core 消息 | ~50M 条 | ~¥50 |
-| Kinesis Data Streams | 3 shards | ~¥300 |
-| Data Firehose | ~5 GB | ~¥20 |
+| Lambda (s3tables-writer) | ~50M 调用, 平均 3s | ~¥200 |
+| Lambda (alarm-processor) | ~50M 调用, 平均 0.5s | ~¥30 |
+| Lambda (ess-auto-dispatch) | ~3K 调用/月 | ~¥0 |
 | S3 Tables | ~5 GB 存储 | ~¥5 |
 | Athena | ~10 GB 扫描 | ~¥50 |
 | QuickSight | 1 用户 | ~¥150 |
-| Lambda | ~100K 调用 | ~¥0 |
-| **合计** | | **~¥575/月** |
+| SNS (告警通知) | ~1K 条 | ~¥0 |
+| **合计** | | **~¥485/月** |
+
+> **成本优势**：使用 Lambda 替代 Kinesis + Firehose，每月节省约 ¥320（无 shard 固定成本），按量付费更适合低流量场景。
