@@ -4,4 +4,4 @@ __pycache__/
 *.log
 .transferred
 .deployed
-*.zip
+*.zip.claude/
