@@ -515,8 +515,9 @@ INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
 # Gateway-only 组件，不转发到一区
 # DataCollectorAgent: gateway, SSH 读一区数据 → MQTT 上报
 # S3UploaderAgent: gateway, SSH 读一区 outbox → S3 上传
+# ControlAgent: gateway, 订阅 IoT Core MQTT → SSH 转发到一区
 # Zone3TransferAgent: 三区专有，管理转发链路本身
-INFRA_SKIP = {'TransferAgent', 'DataCollectorAgent', 'S3UploaderAgent'}
+INFRA_SKIP = {'TransferAgent', 'DataCollectorAgent', 'S3UploaderAgent', 'ControlAgent'}
 
 os.makedirs(MARKER_DIR, exist_ok=True)
 os.makedirs(STAGE_DIR, exist_ok=True)

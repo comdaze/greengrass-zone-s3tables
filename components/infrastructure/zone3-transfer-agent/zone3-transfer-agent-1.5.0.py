@@ -13,8 +13,9 @@ INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
 # Gateway-only components that should NEVER be transferred to Zone1
 # DataCollectorAgent: gateway, SSH reads Zone1 data → MQTT publish
 # S3UploaderAgent: gateway, SSH reads Zone1 outbox → S3 upload
+# ControlAgent: gateway, subscribes IoT Core MQTT → SSH forwards to Zone1
 # Zone3TransferAgent: Zone3 only, manages the transfer itself
-INFRA_SKIP = {'TransferAgent', 'DataCollectorAgent', 'S3UploaderAgent'}
+INFRA_SKIP = {'TransferAgent', 'DataCollectorAgent', 'S3UploaderAgent', 'ControlAgent'}
 
 os.makedirs(MARKER_DIR, exist_ok=True)
 os.makedirs(STAGE_DIR, exist_ok=True)
