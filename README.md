@@ -60,7 +60,7 @@ greengrass-zone-deployment/
 │  IoT Core ←── MQTT 遥测数据 ←── 三区 DataCollectorAgent                │
 │  IoT Core ──→ 控制指令 ──→ 三区转发 ──→ 一区 ControlAgent               │
 │                                                                        │
-│  ┌─ 实时管道 ──────────────────────────────────────────────────────┐   │
+│  ┌─ 实时管道（中国区不支持 Firehose Iceberg，改用 Lambda PyIceberg）─┐   │
 │  │  IoT Rule → Lambda (PyIceberg) → S3 Tables (Iceberg)          │   │
 │  └────────────────────────────────────────────────────────────────┘   │
 │  ┌─ 批量管道 ──────────────────────────────────────────────────────┐   │
