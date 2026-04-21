@@ -5,7 +5,7 @@
 ## 方案文档
 
 - **[跨区组件状态同步方案](docs/cross-zone-component-sync-proposal.md)** — 组件传输、部署、状态回传全链路设计
-- **[实时数据管道方案](docs/realtime-data-pipeline-proposal.md)** — IoT Core → Kinesis → S3 Tables (Iceberg) → Athena
+- **[实时数据管道方案](docs/realtime-data-pipeline-proposal.md)** — IoT Rule → Lambda (PyIceberg) → S3 Tables (Iceberg) → Athena
 - **[批量数据管道方案](docs/batch-data-pipeline-proposal.md)** — S3UploaderAgent → S3 → SQS → Glue ETL → S3 Tables (Iceberg)
 
 ## 核心特性
@@ -14,7 +14,7 @@
 - **Zone 过滤**：TransferAgent 自动识别 gateway/edge 组件，仅转发 edge 组件到一区
 - **增量热更新**：greengrass-cli --merge 只更新目标组件，其他组件零中断
 - **跨区状态可视化**：一区离线设备的组件状态可在云端 Thing Shadow 统一查看（含全量盘点）
-- **双数据入湖管道**：实时（MQTT → Kinesis → S3 Tables）+ 批量（S3 → Glue ETL → S3 Tables）
+- **双数据入湖管道**：实时（IoT Rule → Lambda PyIceberg → S3 Tables）+ 批量（S3 → Glue ETL → S3 Tables）
 - **端到端约 3.5 分钟**，已在生产环境验证
 
 ## 项目结构
@@ -61,7 +61,7 @@ greengrass-zone-deployment/
 │  IoT Core ──→ 控制指令 ──→ 三区转发 ──→ 一区 ControlAgent               │
 │                                                                        │
 │  ┌─ 实时管道 ──────────────────────────────────────────────────────┐   │
-│  │  IoT Rule → Kinesis → Firehose → S3 Tables (Iceberg)          │   │
+│  │  IoT Rule → Lambda (PyIceberg) → S3 Tables (Iceberg)          │   │
 │  └────────────────────────────────────────────────────────────────┘   │
 │  ┌─ 批量管道 ──────────────────────────────────────────────────────┐   │
 │  │  S3 (Parquet) → SQS → Lambda → Glue ETL → S3 Tables (Iceberg) │   │
@@ -209,7 +209,7 @@ aws athena get-query-results --query-execution-id <query-id> \
 | Lambda | `glue-batch-trigger` | SQS 触发，启动 Glue ETL（含冷却时间） |
 | Glue Job | `batch-etl-jsonl-to-iceberg` | Parquet → S3 Tables (Iceberg) |
 | S3 Tables | turbine/ess/grid_telemetry | Iceberg 表，Athena 可查询 |
-| Kinesis Stream | 实时管道数据流 | IoT Rule → Kinesis → Firehose |
+| IoT Rule | `windpower_telemetry_to_lambda` | 实时管道：MQTT → Lambda |
 | Lambda | `s3tables-writer` | 实时管道：PyIceberg 写入 S3 Tables |
 
 ## 状态同步说明
