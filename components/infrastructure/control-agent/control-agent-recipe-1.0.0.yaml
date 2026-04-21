@@ -1,0 +1,30 @@
+RecipeFormatVersion: '2020-01-25'
+ComponentName: com.example.ControlAgent
+ComponentVersion: '1.0.0'
+ComponentDescription: '三区控制下发 - 订阅IoT Core控制指令 → SSH转发到一区'
+ComponentPublisher: System
+ComponentConfiguration:
+  DefaultConfiguration:
+    zone1Ip: "10.0.2.40"
+    accessControl:
+      aws.greengrass.ipc.mqttproxy:
+        com.example.ControlAgent:mqttproxy:1:
+          policyDescription: "订阅控制指令 + 回报执行状态"
+          operations:
+            - "aws.greengrass#SubscribeToIoTCore"
+            - "aws.greengrass#PublishToIoTCore"
+          resources:
+            - "windpower/site/+/turbine/+/control"
+            - "windpower/site/+/ess/+/control"
+            - "windpower/site/+/grid/control"
+            - "windpower/control/status"
+Manifests:
+  - Platform:
+      os: linux
+    Lifecycle:
+      Setenv:
+        ZONE1_IP: "{configuration:/zone1Ip}"
+      Run: python3 -u {artifacts:path}/control-agent-1.0.0.py
+    Dependencies:
+      aws.greengrass.Nucleus:
+        VersionRequirement: ">=2.6.0"

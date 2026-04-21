@@ -4,7 +4,11 @@
 
 ### 1.1 现状
 
-当前项目已实现 Greengrass 跨安全区（一区/三区）的组件自动部署和状态同步。但**数据分析管道**尚未落地——边缘采集的风机运行参数、储能 BMS 数据、电网调度信号等，缺少从边缘到云端的实时数据通道和分析可视化能力。
+当前项目已实现：
+
+1. **组件部署管道**：Greengrass 跨安全区（一区/三区）的组件自动部署和状态同步
+2. **实时数据管道**（已验证）：边缘模拟数据 → Zone1 WindpowerSimulator → outbox → Zone3 DataCollectorAgent → MQTT → IoT Core → Lambda (PyIceberg) → S3 Tables → Athena 查询，端到端链路已打通
+3. **状态同步增强**：Zone3TransferAgent 定期采集 Zone1 真实组件清单，通过 MQTT 回报到云端 Thing Shadow，实现全量库存同步
 
 ### 1.2 目标
 
@@ -362,8 +366,13 @@ aws s3tables create-table --cli-input-json '{
 
 ### 5.2 Step 2：配置 IAM 角色
 
+> **已废弃**：原计划使用 Firehose + Kinesis 架构，但 cn-north-1 不支持 Firehose Iceberg 目标。已改用 IoT Rule → Lambda (PyIceberg) 架构，见 Step 4。以下 Firehose 角色**无需创建**。
+
+<details>
+<summary>（已废弃）Firehose IAM 角色配置</summary>
+
 ```bash
-# Firehose 角色
+# Firehose 角色（已废弃，使用 Lambda 角色替代）
 aws iam create-role --region cn-north-1 \
   --role-name role_firehose_windpower \
   --assume-role-policy-document '{
@@ -426,6 +435,8 @@ aws iam attach-role-policy --region cn-north-1 \
   --role-name role_firehose_windpower \
   --policy-arn "arn:aws-cn:iam::{ACCOUNT_ID}:policy/policy_firehose_windpower"
 ```
+
+</details>
 
 ### 5.3 Step 3：启用 S3 Tables 集成 & 配置 Lake Formation 权限
 
@@ -493,6 +504,11 @@ aws glue get-databases --catalog-id "{ACCOUNT_ID}:s3tablescatalog/windpower-data
 
 #### 5.3.4 授权 Firehose 角色
 
+> **已废弃**：Firehose 角色不再使用，改用 Lambda 角色（见 Step 4）。以下授权**无需执行**。
+
+<details>
+<summary>（已废弃）Firehose Lake Formation 授权</summary>
+
 ```bash
 # 授权 Firehose 角色访问 telemetry 数据库
 aws lakeformation grant-permissions --region cn-north-1 \
@@ -519,6 +535,8 @@ for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
     }"
 done
 ```
+
+</details>
 
 ### 5.4 Step 4：创建 Lambda 函数写入 S3 Tables
 
@@ -727,7 +745,9 @@ aws iot create-topic-rule --region cn-north-1 \
 
 ## 6. 边缘组件实现
 
-### 6.1 一区：SensorCollector 组件
+### 6.1 一区：SensorCollector 组件（待真实设备对接）
+
+> **当前状态**：SensorCollector 设计用于对接真实 Modbus/IEC104 设备。在真实设备就绪前，使用 **WindpowerSimulator v1.2.0**（见 6.5）作为替代，输出模拟数据到 `/tmp/data-outbox/`。
 
 采集风机/储能/电网传感器数据，缓存到本地，定时输出到 `/tmp/data-outbox/`。
 
@@ -998,354 +1018,122 @@ Manifests:
       Run: python3 -u {artifacts:path}/sensor-collector-1.0.0.py
 ```
 
-### 6.2 三区：DataCollectorAgent 组件
+### 6.2 三区：DataCollectorAgent 组件（当前版本 v1.3.0）
 
 从一区读取数据，预处理后通过 MQTT 发布到 IoT Core。
 
-#### 6.2.1 代码：data-collector-agent-1.0.0.py
+> **版本历史**：
+> - v1.0.0：初版，每次 `publish_mqtt()` 新建 IPC 连接
+> - v1.1.0：增加 zone-aware（`GG_ZONE` 环境变量），非 gateway 模式 idle
+> - v1.2.0 → v1.3.0：修复 IPC 连接泄漏——改用 **IPC 单例模式**（`get_ipc()`），错误时自动重连
+
+#### 6.2.1 代码：data-collector-agent-1.2.0.py（部署为 v1.3.0 组件）
+
+代码见 `components/infrastructure/data-collector-agent/data-collector-agent-1.2.0.py`
+
+**关键改进**：
 
 ```python
-#!/usr/bin/env python3
-"""
-DataCollectorAgent v1.0.0 — 三区数据上行组件
-运行在 Zone3 联网 Greengrass Core 上
-SSH 读取一区 /tmp/data-outbox/ 数据 → 预处理 → MQTT 发布到 IoT Core
-"""
-import json
-import os
-import subprocess
-import time
-from datetime import datetime, timezone
+# IPC 单例模式（修复每次 publish 新建连接导致资源耗尽）
+_ipc_client = None
 
-# ─── 配置 ───
-ZONE1_IP = os.environ.get("ZONE1_IP", "10.0.2.40")
-SSH_KEY = "/home/ec2-user/.ssh/zone3_to_zone1"
-SSH_USER = "ec2-user"
-OUTBOX_DIR = "/tmp/data-outbox"
-POLL_INTERVAL = 10  # 轮询间隔（秒）
-
-LOG = "[DataCollectorAgent v1.0.0]"
-
-
-def ssh_list_outbox():
-    """列出一区 outbox 中的文件"""
-    cmd = [
-        "sudo", "-u", "ec2-user",
-        "ssh", "-i", SSH_KEY,
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "ConnectTimeout=5",
-        f"{SSH_USER}@{ZONE1_IP}",
-        f"ls {OUTBOX_DIR}/*.jsonl 2>/dev/null"
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-    if result.returncode != 0 or not result.stdout.strip():
-        return []
-    return result.stdout.strip().split("\n")
-
-
-def ssh_read_file(filepath):
-    """SSH 读取一区文件内容"""
-    cmd = [
-        "sudo", "-u", "ec2-user",
-        "ssh", "-i", SSH_KEY,
-        "-o", "StrictHostKeyChecking=no",
-        f"{SSH_USER}@{ZONE1_IP}",
-        f"cat {filepath}"
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    if result.returncode != 0:
-        return None
-    return result.stdout
-
-
-def ssh_delete_file(filepath):
-    """SSH 删除一区已读取的文件"""
-    cmd = [
-        "sudo", "-u", "ec2-user",
-        "ssh", "-i", SSH_KEY,
-        "-o", "StrictHostKeyChecking=no",
-        f"{SSH_USER}@{ZONE1_IP}",
-        f"rm -f {filepath}"
-    ]
-    subprocess.run(cmd, capture_output=True, timeout=10)
-
+def get_ipc():
+    global _ipc_client
+    if _ipc_client is None:
+        try:
+            from awsiot.greengrasscoreipc import connect
+            _ipc_client = connect()
+        except Exception as e:
+            print(f"{LOG} IPC connect failed: {e}", flush=True)
+    return _ipc_client
 
 def publish_mqtt(topic, payload):
-    """通过 Greengrass IPC 发布 MQTT 消息到 IoT Core"""
     try:
-        from awsiot.greengrasscoreipc import connect
-        from awsiot.greengrasscoreipc.model import (
-            PublishToIoTCoreRequest, QOS
-        )
-        ipc = connect()
+        from awsiot.greengrasscoreipc.model import PublishToIoTCoreRequest, QOS
+        ipc = get_ipc()
+        if not ipc:
+            return False
         request = PublishToIoTCoreRequest(
-            topic_name=topic,
-            qos=QOS.AT_LEAST_ONCE,
+            topic_name=topic, qos=QOS.AT_LEAST_ONCE,
             payload=payload.encode("utf-8")
         )
         ipc.new_publish_to_iot_core().activate(request).result(timeout=5)
         return True
     except Exception as e:
         print(f"{LOG} MQTT publish error: {e}", flush=True)
+        global _ipc_client
+        _ipc_client = None  # 错误时重置，下次自动重连
         return False
 
-
-def determine_topic(record):
-    """根据 device_type 确定 MQTT topic"""
-    site_id = record.get("site_id", "unknown")
-    device_id = record.get("device_id", "unknown")
-    device_type = record.get("device_type", "unknown")
-
-    topic_map = {
-        "wind_turbine":   f"windpower/site/{site_id}/turbine/{device_id}/telemetry",
-        "energy_storage": f"windpower/site/{site_id}/ess/{device_id}/telemetry",
-        "grid_meter":     f"windpower/site/{site_id}/grid/telemetry",
-    }
-    return topic_map.get(device_type, f"windpower/site/{site_id}/unknown/telemetry")
-
-
-def process_batch(content):
-    """处理一个 batch 文件的内容"""
-    published = 0
-    for line in content.strip().split("\n"):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-            topic = determine_topic(record)
-            if publish_mqtt(topic, json.dumps(record, ensure_ascii=False)):
-                published += 1
-        except json.JSONDecodeError:
-            print(f"{LOG} Invalid JSON: {line[:100]}", flush=True)
-    return published
-
-
-def main():
-    print(f"{LOG} Started - polling Zone1 {ZONE1_IP}:{OUTBOX_DIR}", flush=True)
-
+# Zone-aware：非 gateway 模式直接 idle
+GG_ZONE = os.environ.get("GG_ZONE", "")
+if GG_ZONE != "gateway":
+    print(f"{LOG} Not gateway zone, idle", flush=True)
     while True:
-        try:
-            files = ssh_list_outbox()
-            if files:
-                print(f"{LOG} Found {len(files)} batch files", flush=True)
-                for filepath in files:
-                    content = ssh_read_file(filepath)
-                    if content:
-                        count = process_batch(content)
-                        ssh_delete_file(filepath)
-                        print(f"{LOG} Published {count} records from {os.path.basename(filepath)}", flush=True)
-
-            time.sleep(POLL_INTERVAL)
-
-        except Exception as e:
-            print(f"{LOG} Error: {e}", flush=True)
-            time.sleep(POLL_INTERVAL)
-
-
-if __name__ == "__main__":
-    main()
+        time.sleep(3600)
 ```
 
-#### 6.2.2 Recipe：data-collector-agent-recipe-1.0.0.yaml
+#### 6.2.2 Recipe 配置要点
 
 ```yaml
-RecipeFormatVersion: '2020-01-25'
 ComponentName: com.example.DataCollectorAgent
-ComponentVersion: '1.0.0'
-ComponentDescription: '三区数据上行 - SSH读取一区数据 → MQTT发布到IoT Core'
-ComponentPublisher: System
-ComponentConfiguration:
-  DefaultConfiguration:
-    zone1Ip: "10.0.2.40"
-    accessControl:
-      aws.greengrass.ipc.mqttproxy:
-        com.example.DataCollectorAgent:mqttproxy:1:
-          policyDescription: "允许发布场站遥测数据到 IoT Core"
-          operations:
-            - "aws.greengrass#PublishToIoTCore"
-          resources:
-            - "windpower/site/+/turbine/+/telemetry"
-            - "windpower/site/+/ess/+/telemetry"
-            - "windpower/site/+/grid/telemetry"
-            - "windpower/site/+/weather/telemetry"
+ComponentVersion: '1.3.0'
 Manifests:
-  - Platform:
-      os: linux
-    Lifecycle:
+  - Lifecycle:
       Setenv:
-        ZONE1_IP: "{configuration:/zone1Ip}"
-      Run: python3 -u {artifacts:path}/data-collector-agent-1.0.0.py
+        GG_ZONE: "{configuration:/ggZone}"
+      Run: python3 -u {artifacts:path}/data-collector-agent-1.2.0.py
 ```
 
-### 6.3 三区：ControlAgent 组件
+部署时通过 `configurationUpdate.merge` 设置 `ggZone`：
+- Zone3（gateway）：`{"ggZone": "gateway"}` → 正常轮询一区 outbox
+- Zone1（edge）：`{"ggZone": "edge"}` → idle 不运行
+
+### 6.3 三区：ControlAgent 组件（当前版本 v1.2.0）
 
 订阅云端控制指令，通过 SSH 转发到一区执行。
 
-#### 6.3.1 代码：control-agent-1.0.0.py
+> **版本历史**：
+> - v1.0.0：初版
+> - v1.1.0：增加 zone-aware（`GG_ZONE` 环境变量）
+> - v1.2.0：参数化 `GG_ZONE` 配置，非 gateway 模式 idle
 
-```python
-#!/usr/bin/env python3
-"""
-ControlAgent v1.0.0 — 三区控制下发组件
-订阅 IoT Core 控制指令 → SSH 转发到一区执行
-"""
-import json
-import os
-import subprocess
-import time
-import traceback
+代码见 `components/infrastructure/control-agent/`。与 DataCollectorAgent 相同的 zone-aware 模式，只在 Zone3（gateway）上运行。
 
-ZONE1_IP = os.environ.get("ZONE1_IP", "10.0.2.40")
-SSH_KEY = "/home/ec2-user/.ssh/zone3_to_zone1"
-SSH_USER = "ec2-user"
-CONTROL_DIR = "/tmp/control-inbox"  # 一区控制指令目录
-
-LOG = "[ControlAgent v1.0.0]"
-
-
-def on_control_message(topic, payload):
-    """处理控制指令"""
-    try:
-        cmd = json.loads(payload)
-        command_id = cmd.get("command_id", "unknown")
-        device_id = cmd.get("device_id", "unknown")
-        action = cmd.get("action", "unknown")
-
-        print(f"{LOG} Received control: {command_id} → {device_id} action={action}", flush=True)
-
-        # 将控制指令写入一区
-        cmd_json = json.dumps(cmd, ensure_ascii=False)
-        filename = f"cmd-{command_id}.json"
-
-        ssh_cmd = [
-            "sudo", "-u", "ec2-user",
-            "ssh", "-i", SSH_KEY,
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "ConnectTimeout=5",
-            f"{SSH_USER}@{ZONE1_IP}",
-            f"mkdir -p {CONTROL_DIR} && cat > {CONTROL_DIR}/{filename}"
-        ]
-        result = subprocess.run(
-            ssh_cmd, input=cmd_json, capture_output=True,
-            text=True, timeout=10
-        )
-
-        if result.returncode == 0:
-            print(f"{LOG} Control forwarded: {command_id}", flush=True)
-            # 回报执行状态
-            report_control_status(command_id, "forwarded")
-        else:
-            print(f"{LOG} Control forward failed: {result.stderr}", flush=True)
-            report_control_status(command_id, "failed", result.stderr)
-
-    except Exception as e:
-        print(f"{LOG} Control error: {e}", flush=True)
-        traceback.print_exc()
-
-
-def report_control_status(command_id, status, error=None):
-    """回报控制指令执行状态"""
-    try:
-        from awsiot.greengrasscoreipc import connect
-        from awsiot.greengrasscoreipc.model import (
-            PublishToIoTCoreRequest, QOS
-        )
-        payload = json.dumps({
-            "command_id": command_id,
-            "status": status,
-            "error": error,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        })
-        ipc = connect()
-        request = PublishToIoTCoreRequest(
-            topic_name="windpower/control/status",
-            qos=QOS.AT_LEAST_ONCE,
-            payload=payload.encode("utf-8")
-        )
-        ipc.new_publish_to_iot_core().activate(request).result(timeout=5)
-    except Exception as e:
-        print(f"{LOG} Status report error: {e}", flush=True)
-
-
-def main():
-    """订阅 IoT Core 控制 topic"""
-    from awsiot.greengrasscoreipc import connect
-    from awsiot.greengrasscoreipc.model import (
-        SubscribeToIoTCoreRequest, QOS, IoTCoreMessage
-    )
-    import awsiot.greengrasscoreipc.client as client
-
-    print(f"{LOG} Started - subscribing to control topics", flush=True)
-
-    ipc = connect()
-
-    class ControlHandler(client.SubscribeToIoTCoreStreamHandler):
-        def on_stream_event(self, event: IoTCoreMessage):
-            topic = event.message.topic_name
-            payload = event.message.payload.decode("utf-8")
-            on_control_message(topic, payload)
-
-        def on_stream_error(self, error):
-            print(f"{LOG} Stream error: {error}", flush=True)
-            return True
-
-    # 订阅所有控制 topic
-    for pattern in [
-        "windpower/site/+/turbine/+/control",
-        "windpower/site/+/ess/+/control",
-        "windpower/site/+/grid/control",
-    ]:
-        request = SubscribeToIoTCoreRequest(
-            topic_name=pattern,
-            qos=QOS.AT_LEAST_ONCE
-        )
-        handler = ControlHandler()
-        ipc.new_subscribe_to_iot_core(handler).activate(request)
-        print(f"{LOG} Subscribed: {pattern}", flush=True)
-
-    # 保持运行
-    while True:
-        time.sleep(60)
-
-
-if __name__ == "__main__":
-    main()
-```
-
-#### 6.3.2 Recipe：control-agent-recipe-1.0.0.yaml
+#### 6.3.1 Recipe 配置要点
 
 ```yaml
-RecipeFormatVersion: '2020-01-25'
 ComponentName: com.example.ControlAgent
-ComponentVersion: '1.0.0'
-ComponentDescription: '三区控制下发 - 订阅IoT Core控制指令 → SSH转发到一区'
-ComponentPublisher: System
-ComponentConfiguration:
-  DefaultConfiguration:
-    zone1Ip: "10.0.2.40"
-    accessControl:
-      aws.greengrass.ipc.mqttproxy:
-        com.example.ControlAgent:mqttproxy:1:
-          policyDescription: "订阅控制指令 + 回报执行状态"
-          operations:
-            - "aws.greengrass#SubscribeToIoTCore"
-            - "aws.greengrass#PublishToIoTCore"
-          resources:
-            - "windpower/site/+/turbine/+/control"
-            - "windpower/site/+/ess/+/control"
-            - "windpower/site/+/grid/control"
-            - "windpower/control/status"
+ComponentVersion: '1.2.0'
 Manifests:
-  - Platform:
-      os: linux
-    Lifecycle:
+  - Lifecycle:
       Setenv:
-        ZONE1_IP: "{configuration:/zone1Ip}"
-      Run: python3 -u {artifacts:path}/control-agent-1.0.0.py
-    Dependencies:
-      aws.greengrass.Nucleus:
-        VersionRequirement: ">=2.6.0"
+        GG_ZONE: "{configuration:/ggZone}"
+      Run: python3 -u {artifacts:path}/control-agent-1.2.0.py
 ```
+
+### 6.4 Zone3TransferAgent 增强（当前版本 v1.4.0）
+
+> **新增功能**：全量库存同步（Full Inventory Sync）
+
+除了原有的组件传输（Zone3 → Zone1）和部署状态回传功能外，v1.4.0 新增：
+
+- 每 60 秒 SSH 到 Zone1 执行 `greengrass-cli component list`，解析真实组件清单
+- 通过 MQTT 发布 `fullInventory: true` 消息到 `greengrass/inner-zone/deploy-status`
+- 云端 `gg-zone-status` Lambda 收到后**替换整个 Shadow components**（删除已移除的组件）
+- IPC 单例模式 + 错误自动重连（与 DataCollectorAgent 相同修复）
+
+代码见 `components/infrastructure/zone3-transfer-agent/zone3-transfer-agent-1.4.0.py`
+
+### 6.5 WindpowerSimulator 边缘组件（当前版本 v1.2.0）
+
+> **说明**：在真实设备对接之前，使用 WindpowerSimulator 作为 Greengrass 组件运行在 Zone1，模拟风机/储能/电网数据输出到 `/tmp/data-outbox/`，替代 SensorCollector 的角色。
+
+WindpowerSimulator 同时部署到 Zone1 和 Zone3，通过 `GG_ZONE` 区分行为：
+- Zone1（edge）：生成模拟数据 → `/tmp/data-outbox/*.jsonl`
+- Zone3（gateway）：idle 不运行
+
+代码见 `components/business/windpower-simulator/`
 
 
 ---
@@ -1639,7 +1427,14 @@ aws events put-targets --rule rule_ess_auto_dispatch \
 
 ## 9. 数据模拟器（已验证）
 
-代码见 `scripts/windpower-simulator.py`，支持两种模式：
+数据模拟器有两种形态：
+
+1. **云端脚本** `scripts/windpower-simulator.py` — 直接通过 AWS SDK 发布 MQTT 到 IoT Core（绕过边缘）
+2. **边缘组件** `com.example.WindpowerSimulator v1.2.0` — 运行在 Zone1 Greengrass Core 上，输出数据到 `/tmp/data-outbox/*.jsonl`，由 Zone3 DataCollectorAgent 读取上行
+
+**端到端验证使用边缘组件模式（方式 2）**，数据流：Zone1 模拟 → outbox → Zone3 SSH 读取 → MQTT → IoT Core → Lambda → S3 Tables
+
+以下为云端脚本模式的用法：
 
 ### 9.1 使用方法
 
@@ -1698,60 +1493,69 @@ simulator → IoT Core MQTT → IoT Rules (3条 telemetry 规则)
 greengrass-zone-deployment/
 ├── components/
 │   ├── infrastructure/
-│   │   ├── zone3-transfer-agent/          # 已有：组件传输
-│   │   ├── zone1-deploy-agent/            # 已有：本地部署
-│   │   ├── data-collector-agent/          # 新增：三区数据上行
-│   │   │   ├── data-collector-agent-1.0.0.py
-│   │   │   └── data-collector-agent-recipe-1.0.0.yaml
-│   │   └── control-agent/                 # 新增：三区控制下发
-│   │       ├── control-agent-1.0.0.py
-│   │       └── control-agent-recipe-1.0.0.yaml
+│   │   ├── zone3-transfer-agent/          # 组件传输 + 全量库存同步
+│   │   │   ├── zone3-transfer-agent-1.2.0.py
+│   │   │   ├── zone3-transfer-agent-1.3.0.py
+│   │   │   └── zone3-transfer-agent-1.4.0.py  # 当前版本
+│   │   ├── zone1-deploy-agent/            # 本地部署
+│   │   │   ├── zone1-deploy-agent-1.3.0.py
+│   │   │   ├── zone1-deploy-agent-1.4.0.py
+│   │   │   └── zone1-deploy-agent-1.5.0.py  # 当前版本
+│   │   ├── data-collector-agent/          # 三区数据上行（IPC 单例 + zone-aware）
+│   │   │   └── data-collector-agent-1.2.0.py  # 部署为 v1.3.0 组件
+│   │   └── control-agent/                 # 三区控制下发（zone-aware）
 │   └── business/
-│       ├── sensor-collector/              # 新增：一区传感器采集
-│       │   ├── sensor-collector-1.0.0.py
-│       │   └── sensor-collector-recipe-1.0.0.yaml
-│       ├── component1/                    # 已有
-│       ├── component2/                    # 已有
-│       └── component3/                    # 已有
+│       ├── windpower-simulator/           # 风储电网数据模拟（Greengrass 组件）
+│       ├── sensor-collector/              # 一区传感器采集（真实设备对接用）
+│       └── ping-test/                     # 网络连通性测试
 ├── lambda/
-│   ├── gg-sync/                           # 已有：状态镜像同步
-│   ├── gg-status/                         # 已有：真实状态回传
-│   ├── s3tables-writer/                   # 新增：IoT → S3 Tables 写入
+│   ├── s3tables-writer/                   # IoT → S3 Tables 写入（PyIceberg）
 │   │   ├── index.py
 │   │   └── build-layer.sh
-│   ├── alarm-processor/                   # 新增：告警处理
-│   │   ├── index.py
-│   │   └── policy.json
-│   └── ess-auto-dispatch/                 # 新增：储能自动调度
-│       ├── index.py
-│       └── policy.json
+│   ├── alarm-processor/                   # 告警处理 → SNS
+│   │   └── index.py
+│   └── ess-auto-dispatch/                 # 储能自动调度（EventBridge 触发）
+│       └── index.py
 ├── scripts/
-│   └── windpower-simulator.py             # 新增：数据模拟器
+│   └── windpower-simulator.py             # 云端数据模拟器（直接 MQTT 发布）
 └── docs/
-    ├── cross-zone-component-sync-proposal.md   # 已有
+    ├── cross-zone-component-sync-proposal.md
     ├── realtime-data-pipeline-proposal.md       # 本文档
-    └── genai-scenarios.md                       # 已有
+    └── genai-scenarios.md
 ```
 
 ---
 
 ## 11. 实施计划
 
-| 阶段 | 内容 | 状态 | 依赖 |
+| 阶段 | 内容 | 状态 | 备注 |
 |------|------|------|------|
-| **Phase 1** | S3 Tables + Lambda (PyIceberg) + IoT Rules 云端管道 | ✅ 已完成 | AWS 账号权限 |
-| **Phase 2** | DataCollectorAgent（三区）+ SensorCollector（一区）边缘组件 | 待开始 | Phase 1 |
-| **Phase 3** | 数据模拟器验证端到端数据流 | ✅ 已完成 | Phase 1 |
-| **Phase 4** | Athena 查询验证 + QuickSight 仪表盘 | ⏳ Athena 已验证, QuickSight 待配 | Phase 1 数据到达 |
-| **Phase 5** | 告警 Lambda + 自动调度 Lambda | ✅ 已完成 | Phase 1 |
-| **Phase 6** | 真实设备对接（Modbus/IEC104） | 待开始 | 现场设备就绪 |
+| **Phase 1** | S3 Tables + Lambda (PyIceberg) + IoT Rules 云端管道 | ✅ 已完成 | |
+| **Phase 2** | DataCollectorAgent v1.3.0 + WindpowerSimulator v1.2.0 边缘组件 | ✅ 已完成 | Zone1/Zone3 均部署成功 |
+| **Phase 3** | 边缘端到端数据流验证 | ✅ 已完成 | Zone1 模拟 → Zone3 上行 → IoT Core → S3 Tables |
+| **Phase 4** | Athena 查询验证 + QuickSight 仪表盘 | ⏳ Athena 已验证, QuickSight 待配 | |
+| **Phase 5** | 告警 Lambda + 自动调度 Lambda | ✅ 已完成 | |
+| **Phase 6** | Zone1 全量库存同步 + Shadow 状态准确化 | ✅ 已完成 | Zone3TransferAgent v1.4.0 |
+| **Phase 7** | 真实设备对接（Modbus/IEC104） | 待开始 | 现场设备就绪后启动 |
 
 ### 关键里程碑
 
-1. **数据到达 S3 Tables** — 模拟器数据通过 MQTT → IoT Rule → Lambda (PyIceberg) → S3 Tables 全链路打通
-2. **QuickSight 仪表盘上线** — 场站总览、风机监控、储能监控三个仪表盘可用
-3. **控制指令闭环** — 云端下发控制 → 边缘执行 → 状态回报
-4. **真实设备数据** — 一区 Modbus/IEC104 采集 → 三区上行 → 云端分析
+1. ~~**数据到达 S3 Tables**~~ ✅ — 模拟器数据通过 MQTT → IoT Rule → Lambda (PyIceberg) → S3 Tables 全链路打通
+2. ~~**边缘端到端数据流**~~ ✅ — Zone1 WindpowerSimulator → outbox → Zone3 DataCollectorAgent → IoT Core → S3 Tables
+3. ~~**Zone1 状态准确同步**~~ ✅ — Zone3TransferAgent 每 60s 采集 Zone1 组件清单 → MQTT → Lambda → Thing Shadow 全量替换
+4. **QuickSight 仪表盘上线** — 场站总览、风机监控、储能监控三个仪表盘可用
+5. **控制指令闭环** — 云端下发控制 → 边缘执行 → 状态回报
+6. **真实设备数据** — 一区 Modbus/IEC104 采集 → 三区上行 → 云端分析
+
+### 踩坑记录
+
+| 问题 | 原因 | 解决方案 |
+|------|------|---------|
+| DataCollectorAgent 运行 ~20 分钟后数据中断 | 每次 `publish_mqtt()` 调用 `connect()` 新建 IPC 连接，导致资源耗尽 | v1.3.0 改用 IPC 单例模式 `get_ipc()`，错误时重置自动重连 |
+| Zone3 部署 OOM（unable to create native thread） | t3.large 8GB 内存下运行过多组件（含 3 个 BROKEN 状态组件） | 移除不必要的测试组件，精简部署 |
+| Zone1Core Shadow 残留旧组件条目 | Lambda 只合并新状态，不删除已移除组件 | Zone3TransferAgent v1.4.0 全量库存 + Lambda `fullInventory` 模式替换整个 Shadow |
+| TestSensor 在 Zone3 持续运行 | 来自本地部署历史，非当前 thing group 部署 | 创建一次性 Cleanup 组件通过 `greengrass-cli deployment create --remove` 清除 |
+| cn-north-1 不支持 Firehose Iceberg 目标 | 区域服务限制 | 改用 IoT Rule → Lambda (PyIceberg) → S3 Tables 架构 |
 
 ---
 
@@ -1760,7 +1564,8 @@ greengrass-zone-deployment/
 ### 12.1 中国区（cn-north-1）适配
 
 - ARN 前缀使用 `arn:aws-cn` 而非 `arn:aws`
-- S3 Tables 需确认中国区可用性（如不可用，降级为普通 S3 + Glue Iceberg 表）
+- ✅ S3 Tables 已确认 cn-north-1 可用，通过 PyIceberg REST catalog 写入正常
+- ❌ Firehose Iceberg 目标在 cn-north-1 不可用，已改用 Lambda 架构
 - QuickSight 中国区功能可能有差异，需提前验证
 
 ### 12.2 跨安全区数据传输

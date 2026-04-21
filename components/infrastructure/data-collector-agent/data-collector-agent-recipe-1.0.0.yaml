@@ -1,0 +1,26 @@
+RecipeFormatVersion: '2020-01-25'
+ComponentName: com.example.DataCollectorAgent
+ComponentVersion: '1.0.0'
+ComponentDescription: '三区数据上行 - SSH读取一区数据 → MQTT发布到IoT Core'
+ComponentPublisher: System
+ComponentConfiguration:
+  DefaultConfiguration:
+    zone1Ip: "10.0.2.40"
+    accessControl:
+      aws.greengrass.ipc.mqttproxy:
+        com.example.DataCollectorAgent:mqttproxy:1:
+          policyDescription: "允许发布场站遥测数据到 IoT Core"
+          operations:
+            - "aws.greengrass#PublishToIoTCore"
+          resources:
+            - "windpower/site/+/turbine/+/telemetry"
+            - "windpower/site/+/ess/+/telemetry"
+            - "windpower/site/+/grid/telemetry"
+            - "windpower/site/+/weather/telemetry"
+Manifests:
+  - Platform:
+      os: linux
+    Lifecycle:
+      Setenv:
+        ZONE1_IP: "{configuration:/zone1Ip}"
+      Run: python3 -u {artifacts:path}/data-collector-agent-1.0.0.py
