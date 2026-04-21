@@ -26,7 +26,7 @@ greengrass-zone-deployment/
 │   │   ├── zone3-transfer-agent/      # 三区：组件传输 + Zone过滤 + 反向状态读取 + 全量盘点
 │   │   ├── zone1-deploy-agent/        # 一区：自动部署 + 状态写入
 │   │   ├── data-collector-agent/      # 三区：数据上行（SSH读一区→MQTT→IoT Core）
-│   │   ├── control-agent/             # 一区：控制指令接收（IoT Core→三区→SSH→一区执行）
+│   │   ├── control-agent/             # 三区：控制下发（订阅IoT Core→SSH转发到一区）
 │   │   └── s3-uploader-agent/         # 三区：批量数据上传（SSH读一区outbox→Parquet→S3）
 │   └── business/
 │       ├── sensor-collector/          # 一区：传感器采集（Modbus/IEC104→SQLite→outbox）
@@ -58,7 +58,7 @@ greengrass-zone-deployment/
 │                                                                        │
 │  IoT Core ──→ Thing Group 部署 ──→ 三区 Core                           │
 │  IoT Core ←── MQTT 遥测数据 ←── 三区 DataCollectorAgent                │
-│  IoT Core ──→ 控制指令 ──→ 三区转发 ──→ 一区 ControlAgent               │
+│  IoT Core ──→ 控制指令 ──→ 三区 ControlAgent ──→ SSH ──→ 一区           │
 │                                                                        │
 │  ┌─ 实时管道（中国区不支持 Firehose Iceberg，改用 Lambda PyIceberg）─┐   │
 │  │  IoT Rule → Lambda (PyIceberg) → S3 Tables (Iceberg)          │   │
@@ -86,6 +86,7 @@ greengrass-zone-deployment/
 │  │   └── 盘点: 每 60s SSH greengrass-cli → 全量组件清单上报             │
 │  ├── DataCollectorAgent: SSH 读一区数据 → MQTT 发布到 IoT Core          │
 │  ├── S3UploaderAgent: SSH 读一区 outbox → Parquet → 上传 S3             │
+│  ├── ControlAgent: 订阅 IoT Core 控制指令 → SSH 转发到一区              │
 │  └── 业务组件 (运行中)                                                  │
 └────────────────────────────────────────────────────────────────────────┘
                         │
@@ -97,7 +98,6 @@ greengrass-zone-deployment/
 │  Greengrass Core (Zone1Core)                                           │
 │  ├── DeployAgent v1.5.0: 检测新文件 → greengrass-cli 部署              │
 │  │   └── 部署后写 status.json 供三区读取                                │
-│  ├── ControlAgent: 接收控制指令 → 本地执行                              │
 │  ├── WindpowerSimulator: 模拟风机/储能/并网数据 → outbox                 │
 │  └── 业务组件 (增量热更新)                                              │
 └────────────────────────────────────────────────────────────────────────┘
@@ -110,8 +110,8 @@ greengrass-zone-deployment/
 | TransferAgent | 三区 (gateway) | 组件传输 + 状态回传，不转发到一区 |
 | DataCollectorAgent | 三区 (gateway) | SSH 读一区数据，不转发到一区 |
 | S3UploaderAgent | 三区 (gateway) | SSH 读一区 outbox 上传 S3，不转发到一区 |
+| ControlAgent | 三区 (gateway) | 订阅 IoT Core 控制指令，SSH 转发到一区 |
 | DeployAgent | 一区 (edge) | 由 TransferAgent 转发部署 |
-| ControlAgent | 一区 (edge) | 由 TransferAgent 转发部署 |
 | WindpowerSimulator | 一区 (edge) | 由 TransferAgent 转发部署 |
 | SensorCollector | 一区 (edge) | 由 TransferAgent 转发部署 |
 
@@ -209,7 +209,7 @@ aws athena get-query-results --query-execution-id <query-id> \
 | Lambda | `glue-batch-trigger` | SQS 触发，启动 Glue ETL（含冷却时间） |
 | Glue Job | `batch-etl-jsonl-to-iceberg` | Parquet → S3 Tables (Iceberg) |
 | S3 Tables | turbine/ess/grid_telemetry | Iceberg 表，Athena 可查询 |
-| IoT Rule | `windpower_telemetry_to_lambda` | 实时管道：MQTT → Lambda |
+| IoT Rule | `rule_turbine/ess/grid_to_s3tables` | 实时管道：MQTT → Lambda（按设备类型 3 条规则） |
 | Lambda | `s3tables-writer` | 实时管道：PyIceberg 写入 S3 Tables |
 
 ## 状态同步说明
