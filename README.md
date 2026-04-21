@@ -159,6 +159,35 @@ aws iot-data get-thing-shadow \
   /tmp/shadow.json && python3 -m json.tool /tmp/shadow.json
 ```
 
+### 查看数据管道
+
+```bash
+# S3 原始数据文件数量
+aws s3 ls s3://windpower-raw-data-456370280007/raw/ --recursive --profile bjs --region cn-north-1 | wc -l
+
+# 最新上传的文件
+aws s3 ls s3://windpower-raw-data-456370280007/raw/ --recursive --profile bjs --region cn-north-1 | tail -5
+
+# Glue ETL 最近运行状态
+aws glue get-job-runs --job-name batch-etl-jsonl-to-iceberg --max-results 5 \
+  --profile bjs --region cn-north-1 \
+  --output table --query 'JobRuns[].{State:JobRunState,Started:StartedOn,Duration:ExecutionTime}'
+
+# Athena 查询 S3 Tables (Iceberg) 数据量
+# Catalog 格式: "s3tablescatalog/<bucket-name>".namespace.table
+aws athena start-query-execution \
+  --query-string "
+    SELECT 'turbine' as tbl, count(*) as cnt FROM \"s3tablescatalog/windpower-batch-data\".telemetry.turbine_telemetry
+    UNION ALL SELECT 'ess', count(*) FROM \"s3tablescatalog/windpower-batch-data\".telemetry.ess_telemetry
+    UNION ALL SELECT 'grid', count(*) FROM \"s3tablescatalog/windpower-batch-data\".telemetry.grid_telemetry
+  " --work-group primary --region cn-north-1 --profile bjs
+
+# 获取 Athena 查询结果（替换 <query-id>）
+aws athena get-query-results --query-execution-id <query-id> \
+  --region cn-north-1 --profile bjs --output table \
+  --query 'ResultSet.Rows[*].Data[*].VarCharValue'
+```
+
 ## 已部署云端资源（cn-north-1）
 
 ### 状态同步
