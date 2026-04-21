@@ -7,7 +7,7 @@ SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
 MARKER_DIR = '/tmp/transfer-markers'
 STAGE_DIR = '/tmp/transfer-stage'
 MQTT_TOPIC = 'greengrass/inner-zone/deploy-status'
-LOG = '[Zone3TransferAgent v1.5.1]'
+LOG = '[Zone3TransferAgent v1.5.3]'
 INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
 
 # Gateway-only components that should NEVER be transferred to Zone1
