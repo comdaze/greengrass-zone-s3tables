@@ -27,7 +27,7 @@ Zone1 outbox (JSONL)
     ──SSH──→ Zone3 S3UploaderAgent（新组件）
     ──本地转 Parquet──→ 暂存 /tmp/s3-stage/
     ──aws s3 cp──→ S3 原始数据桶（Parquet, Hive-style 分区）
-    ──S3 Event → EventBridge → Lambda（攒批触发）──→ Glue Batch ETL
+    ──S3 Event → SQS（5min 攒批）→ Lambda → Glue Batch ETL
     → S3 Tables（Iceberg 格式）
     → Athena 查询
 ```
@@ -41,7 +41,7 @@ Zone1 outbox (JSONL)
 │ DataCollectorAgent           │       │ S3UploaderAgent（新组件）         │
 │    ↓ MQTT                   │       │    ↓ aws s3 cp                   │
 │ IoT Core → Lambda (PyIceberg)│       │ S3 原始数据桶 (Parquet)           │
-│    ↓                        │       │    ↓ S3 Event → Lambda 攒批触发   │
+│    ↓                        │       │    ↓ S3 Event → SQS → Lambda     │
 │ S3 Tables (Iceberg)         │       │ Glue Batch ETL                   │
 │    ↓                        │       │    ↓                             │
 │ 实时告警 / 低延迟监控        │       │ S3 Tables (Iceberg) → 批量分析    │
@@ -76,12 +76,13 @@ Zone1 outbox (JSONL)
 │                          AWS Cloud (cn-north-1)                          │
 │                                                                          │
 │  ┌──────────────────────┐                                                │
-│  │  S3 原始数据桶        │   S3 Event                                    │
-│  │  windpower-raw-data   │─→EventBridge─→┌────────────────┐             │
-│  │  (Parquet, Hive 分区) │              │ Lambda 攒批触发  │             │
-│  └──────────────────────┘              │ (5min cooldown) │             │
-│                                         └───────┬────────┘             │
-│                                                  ↓                      │
+│  │  S3 原始数据桶        │   S3 Event Notification                       │
+│  │  windpower-raw-data   │─→ SQS Queue ─→┌────────────────┐            │
+│  │  (Parquet, Hive 分区) │  (5min batch)  │ Lambda 攒批触发 │            │
+│  └──────────────────────┘                │ (glue-batch-   │            │
+│                                           │  etl-trigger)  │            │
+│                                           └───────┬────────┘            │
+│                                                    ↓                    │
 │                                         ┌──────────────┐               │
 │                                         │  Glue ETL    │               │
 │                                         │  Batch Job   │               │
@@ -132,7 +133,7 @@ Zone1 WindpowerSimulator → /tmp/data-outbox/batch-{ts}.jsonl
                    device_type=wind_turbine/year=2026/month=04/day=21/batch-{ts}.parquet
                    device_type=energy_storage/year=2026/month=04/day=21/batch-{ts}.parquet
                    device_type=grid_meter/year=2026/month=04/day=21/batch-{ts}.parquet
-    ──S3 Event → EventBridge → Lambda（5min cooldown）──→ Glue ETL Job
+    ──S3 Event → SQS（5min batch window）→ Lambda ──→ Glue ETL Job
     → DynamicFrame(format="parquet") → filter by device_type → append to Iceberg
     → S3 Tables: turbine_telemetry / ess_telemetry / grid_telemetry
 ```
@@ -481,7 +482,7 @@ Manifests:
 - **Glue 5.0**（必须，4.0 不支持 S3 Tables）：原生支持 Apache Iceberg + S3 Tables REST catalog
 - **PySpark**：DynamicFrame 读取 Parquet → 按 `device_type` 分流 → `writeTo().append()` 到 Iceberg 表
 - **Job Bookmark**：Glue 自动追踪已处理的 S3 文件，避免重复写入
-- **S3 事件触发**：S3 PutObject → EventBridge → Lambda（攒批 cooldown）→ Glue Job
+- **S3 事件触发**：S3 PutObject → SQS（5min batch window）→ Lambda → Glue Job
 - **最小资源**：2x G.1X workers（~160 MB/天数据量不需要更多）
 
 ### 5.2 Glue ETL 脚本（已验证）
@@ -491,7 +492,7 @@ Manifests:
 ```python
 """
 Glue Batch ETL: S3 Parquet (Hive 分区) → S3 Tables (Iceberg)
-触发方式: S3 Event → EventBridge → Lambda (攒批 cooldown 5min) → Glue Job
+触发方式: S3 Event → SQS (5min batch window) → Lambda → Glue Job
 输入: s3://windpower-raw-data-456370280007/raw/ (Parquet, 全 STRING 列)
 输出: S3 Tables windpower-batch-data / telemetry / {turbine|ess|grid}_telemetry
 
@@ -785,210 +786,76 @@ for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
 done
 ```
 
-### 6.4 创建 EventBridge → Glue 触发角色
+### 6.4 Lambda 触发器角色
 
-```bash
-aws iam create-role --region cn-north-1 \
-  --role-name role_eventbridge_glue_trigger \
-  --assume-role-policy-document '{
-    "Version": "2012-10-17",
-    "Statement": [{
-      "Effect": "Allow",
-      "Principal": {"Service": "events.amazonaws.com"},
-      "Action": "sts:AssumeRole"
-    }]
-  }'
-
-aws iam put-role-policy \
-  --role-name role_eventbridge_glue_trigger \
-  --policy-name GlueTriggerPolicy \
-  --policy-document '{
-    "Version": "2012-10-17",
-    "Statement": [{
-      "Effect": "Allow",
-      "Action": ["glue:notifyEvent"],
-      "Resource": "*"
-    }]
-  }'
-```
+> Lambda 角色 `role_lambda_glue_trigger` 的创建和权限配置见第 7.4 节。
+> 包含：CloudWatch Logs + Glue StartJobRun/GetJobRuns + SQS ReceiveMessage/DeleteMessage。
 
 ---
 
-## 7. S3 事件触发（攒批模式）
+## 7. S3 事件触发（攒批模式）— 已验证
 
-### 7.1 触发机制设计
+> **踩坑记录**：cn-north-1 EventBridge → Lambda 异步调用存在问题（AsyncEventsReceived 有数据但 Lambda 不执行），
+> 改用 **S3 Event → SQS → Lambda (event source mapping)** 方案，利用 SQS 的 `MaximumBatchingWindowInSeconds` 实现原生攒批。
+
+### 7.1 触发机制设计（已验证）
 
 ```
 S3 PutObject (raw/*.parquet)
-    → EventBridge Rule（匹配 s3:ObjectCreated）
-    → Lambda（glue-batch-etl-trigger）
-        ├── 检查 Glue Job 是否正在运行
-        ├── 检查距上次启动是否超过 COOLDOWN（5 分钟）
-        ├── 未满足 → 跳过（等待下一个 S3 事件再检查）
-        └── 满足 → 启动 Glue Job（Job Bookmark 自动处理增量文件）
+    → S3 Event Notification
+    → SQS Queue（s3-raw-to-glue-trigger）
+    → Lambda Event Source Mapping（batch window = 300s）
+        ├── 5 分钟内的消息在 SQS 中积攒
+        └── 窗口到期 → Lambda 批量接收 → 检查 Glue → 启动 Job
 ```
 
 **攒批原理**：
-- S3UploaderAgent 每 30 秒上传一批文件，每次上传都会触发 Lambda
-- Lambda 通过 **cooldown 机制**（默认 5 分钟）避免频繁启动 Glue Job
-- cooldown 期间积累的文件由下一次 Glue Job 通过 Job Bookmark 批量处理
-- 效果：~5 分钟攒批窗口，Glue Job 每次处理 ~10 批数据
+- S3UploaderAgent 每 30 秒上传一批文件，S3 事件通知发送到 SQS
+- Lambda Event Source Mapping 配置 `MaximumBatchingWindowInSeconds=300`（5 分钟）
+- SQS 消息在队列中积攒，窗口到期后 Lambda 批量接收（最多 10 条/次）
+- Lambda 检查 Glue Job 状态：未运行 → 启动；运行中 → 跳过（下次 SQS 轮询再处理）
+- Glue Job Bookmark 自动识别增量文件，一次处理所有新文件
+- **与 cooldown 方案的区别**：攒批窗口由 SQS event source mapping 原生控制，比 Lambda 代码内 cooldown 更可靠
 
-### 7.2 前置条件：S3 桶启用 EventBridge 通知
-
-```bash
-# 3.1 节已配置，确认即可
-aws s3api get-bucket-notification-configuration \
-  --bucket windpower-raw-data-456370280007 \
-  --region cn-north-1
-# 应包含 "EventBridgeConfiguration": {}
-```
-
-### 7.3 Lambda 攒批触发器
-
-```python
-# lambda/glue-batch-trigger/index.py
-import boto3
-import time
-import os
-
-glue = boto3.client("glue")
-
-JOB_NAME = os.environ.get("GLUE_JOB_NAME", "batch-etl-jsonl-to-iceberg")
-COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "300"))  # 5 分钟
-
-
-def lambda_handler(event, context):
-    """S3 事件触发，攒批启动 Glue ETL Job。
-
-    攒批逻辑：
-    1. 如果 Glue Job 正在运行 → 跳过（运行中的 Job 会处理已有文件）
-    2. 如果上次 Job 启动时间 < COOLDOWN → 跳过（等攒批窗口结束）
-    3. 否则 → 启动新的 Glue Job Run
-    """
-    # 检查最近的 Job Run 状态
-    try:
-        runs = glue.get_job_runs(JobName=JOB_NAME, MaxResults=1)
-        if runs["JobRuns"]:
-            latest = runs["JobRuns"][0]
-            status = latest["JobRunState"]
-
-            # Job 正在运行，跳过
-            if status in ("STARTING", "RUNNING", "STOPPING"):
-                print(f"Job {JOB_NAME} is {status}, skipping")
-                return {"triggered": False, "reason": f"job_{status.lower()}"}
-
-            # Cooldown 检查：上次启动时间距今是否超过阈值
-            started = latest["StartedOn"].timestamp()
-            elapsed = time.time() - started
-            if elapsed < COOLDOWN_SECONDS:
-                remaining = int(COOLDOWN_SECONDS - elapsed)
-                print(f"Cooldown: {remaining}s remaining, skipping")
-                return {"triggered": False, "reason": "cooldown", "remaining_seconds": remaining}
-    except Exception as e:
-        print(f"Error checking job runs: {e}")
-        # 查询失败时仍尝试启动
-
-    # 启动 Glue Job
-    try:
-        response = glue.start_job_run(JobName=JOB_NAME)
-        run_id = response["JobRunId"]
-        print(f"Started {JOB_NAME}: {run_id}")
-        return {"triggered": True, "jobRunId": run_id}
-    except glue.exceptions.ConcurrentRunsExceededException:
-        print(f"Concurrent run limit reached, skipping")
-        return {"triggered": False, "reason": "concurrent_limit"}
-    except Exception as e:
-        print(f"Failed to start job: {e}")
-        raise
-```
-
-### 7.4 部署 Lambda
+### 7.2 创建 SQS 队列
 
 ```bash
-# 创建部署包
-mkdir -p /tmp/glue-batch-trigger
-cat > /tmp/glue-batch-trigger/index.py << 'PYEOF'
-import boto3, time, os
-
-glue = boto3.client("glue")
-JOB_NAME = os.environ.get("GLUE_JOB_NAME", "batch-etl-jsonl-to-iceberg")
-COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "300"))
-
-def lambda_handler(event, context):
-    try:
-        runs = glue.get_job_runs(JobName=JOB_NAME, MaxResults=1)
-        if runs["JobRuns"]:
-            latest = runs["JobRuns"][0]
-            status = latest["JobRunState"]
-            if status in ("STARTING", "RUNNING", "STOPPING"):
-                print(f"Job is {status}, skipping")
-                return {"triggered": False, "reason": f"job_{status.lower()}"}
-            elapsed = time.time() - latest["StartedOn"].timestamp()
-            if elapsed < COOLDOWN_SECONDS:
-                print(f"Cooldown: {int(COOLDOWN_SECONDS - elapsed)}s remaining")
-                return {"triggered": False, "reason": "cooldown"}
-    except Exception as e:
-        print(f"Check failed: {e}")
-    try:
-        resp = glue.start_job_run(JobName=JOB_NAME)
-        print(f"Started: {resp['JobRunId']}")
-        return {"triggered": True, "jobRunId": resp["JobRunId"]}
-    except glue.exceptions.ConcurrentRunsExceededException:
-        return {"triggered": False, "reason": "concurrent_limit"}
-PYEOF
-
-cd /tmp/glue-batch-trigger && zip -j /tmp/glue-batch-trigger.zip index.py
-
-# 创建 Lambda 函数
-aws lambda create-function --region cn-north-1 \
-  --function-name glue-batch-etl-trigger \
-  --runtime python3.12 \
-  --handler index.lambda_handler \
-  --role arn:aws-cn:iam::456370280007:role/role_lambda_glue_trigger \
-  --zip-file fileb:///tmp/glue-batch-trigger.zip \
-  --timeout 30 --memory-size 128 \
-  --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=300}'
-```
-
-### 7.5 创建 EventBridge 规则
-
-```bash
-# 创建规则：匹配 S3 PutObject 事件
-aws events put-rule --region cn-north-1 \
-  --name rule_s3_raw_to_glue_etl \
-  --state ENABLED \
-  --description "S3 raw Parquet upload triggers Glue ETL (with cooldown)" \
-  --event-pattern '{
-    "source": ["aws.s3"],
-    "detail-type": ["Object Created"],
-    "detail": {
-      "bucket": {"name": ["windpower-raw-data-456370280007"]},
-      "object": {"key": [{"prefix": "raw/"}]}
-    }
+# 创建 SQS 队列（消息保留 1 小时，可见性超时 60s）
+aws sqs create-queue --region cn-north-1 \
+  --queue-name s3-raw-to-glue-trigger \
+  --attributes '{
+    "VisibilityTimeout": "60",
+    "MessageRetentionPeriod": "3600"
   }'
+# 返回: https://sqs.cn-north-1.amazonaws.com.cn/456370280007/s3-raw-to-glue-trigger
 
-# 添加 Lambda 作为目标
-aws events put-targets --region cn-north-1 \
-  --rule rule_s3_raw_to_glue_etl \
-  --targets '[{
-    "Id": "glue-batch-trigger",
-    "Arn": "arn:aws-cn:lambda:cn-north-1:456370280007:function:glue-batch-etl-trigger"
-  }]'
-
-# 授权 EventBridge 调用 Lambda
-aws lambda add-permission --region cn-north-1 \
-  --function-name glue-batch-etl-trigger \
-  --statement-id eventbridge-s3-trigger \
-  --action lambda:InvokeFunction \
-  --principal events.amazonaws.com \
-  --source-arn arn:aws-cn:events:cn-north-1:456370280007:rule/rule_s3_raw_to_glue_etl
+# 设置 SQS 策略：允许 S3 发送消息
+aws sqs set-queue-attributes --region cn-north-1 \
+  --queue-url https://sqs.cn-north-1.amazonaws.com.cn/456370280007/s3-raw-to-glue-trigger \
+  --attributes '{
+    "Policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"s3.amazonaws.com\"},\"Action\":\"sqs:SendMessage\",\"Resource\":\"arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger\",\"Condition\":{\"ArnLike\":{\"aws:SourceArn\":\"arn:aws-cn:s3:::windpower-raw-data-456370280007\"}}}]}"
+  }'
 ```
 
-### 7.6 Lambda IAM 角色
+### 7.3 配置 S3 事件通知 → SQS
 
 ```bash
-# 创建角色（如果尚未创建）
+aws s3api put-bucket-notification-configuration \
+  --bucket windpower-raw-data-456370280007 --region cn-north-1 \
+  --notification-configuration '{
+    "QueueConfigurations": [{
+      "Id": "raw-parquet-to-sqs",
+      "QueueArn": "arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger",
+      "Events": ["s3:ObjectCreated:*"],
+      "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": "raw/"}]}}
+    }],
+    "EventBridgeConfiguration": {}
+  }'
+```
+
+### 7.4 Lambda IAM 角色
+
+```bash
 aws iam create-role --region cn-north-1 \
   --role-name role_lambda_glue_trigger \
   --assume-role-policy-document '{
@@ -1000,7 +867,7 @@ aws iam create-role --region cn-north-1 \
     }]
   }'
 
-# 附加权限：CloudWatch Logs + Glue Job 操作
+# 权限：CloudWatch Logs + Glue Job + SQS 消费
 aws iam put-role-policy --region cn-north-1 \
   --role-name role_lambda_glue_trigger \
   --policy-name glue-trigger-policy \
@@ -1016,25 +883,122 @@ aws iam put-role-policy --region cn-north-1 \
         "Effect": "Allow",
         "Action": ["glue:StartJobRun", "glue:GetJobRuns"],
         "Resource": "arn:aws-cn:glue:cn-north-1:456370280007:job/batch-etl-jsonl-to-iceberg"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+        "Resource": "arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger"
       }
     ]
   }'
 ```
 
-### 7.7 调整攒批窗口
+### 7.5 Lambda 攒批触发器
 
-通过环境变量 `COOLDOWN_SECONDS` 控制攒批时间：
+```python
+# lambda/glue-batch-trigger/index.py
+import boto3, time, os
+
+glue = boto3.client("glue")
+JOB_NAME = os.environ.get("GLUE_JOB_NAME", "batch-etl-jsonl-to-iceberg")
+COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "300"))
+
+
+def lambda_handler(event, context):
+    """SQS 攒批触发，启动 Glue ETL Job。
+
+    由 SQS Event Source Mapping 触发（MaximumBatchingWindowInSeconds=300）。
+    SQS 积攒 5 分钟消息后批量传递给此函数。
+
+    双重保护：
+    1. SQS batch window 保证最低 5 分钟攒批间隔
+    2. Lambda 内检查 Glue Job 状态，避免并发运行
+    """
+    record_count = len(event.get("Records", []))
+    print(f"Triggered by: aws:sqs, {record_count} record(s)")
+
+    try:
+        runs = glue.get_job_runs(JobName=JOB_NAME, MaxResults=1)
+        if runs["JobRuns"]:
+            latest = runs["JobRuns"][0]
+            status = latest["JobRunState"]
+            if status in ("STARTING", "RUNNING", "STOPPING"):
+                print(f"Job is {status}, skipping")
+                return {"triggered": False, "reason": f"job_{status.lower()}"}
+            elapsed = time.time() - latest["StartedOn"].timestamp()
+            if elapsed < COOLDOWN_SECONDS:
+                print(f"Cooldown: {int(COOLDOWN_SECONDS - elapsed)}s remaining")
+                return {"triggered": False, "reason": "cooldown"}
+    except Exception as e:
+        print(f"Check failed: {e}")
+
+    try:
+        resp = glue.start_job_run(JobName=JOB_NAME)
+        print(f"Started: {resp['JobRunId']}")
+        return {"triggered": True, "jobRunId": resp["JobRunId"]}
+    except glue.exceptions.ConcurrentRunsExceededException:
+        return {"triggered": False, "reason": "concurrent_limit"}
+    except Exception as e:
+        print(f"Start failed: {e}")
+        return {"triggered": False, "reason": str(e)}
+```
+
+### 7.6 部署 Lambda + SQS Event Source Mapping
 
 ```bash
-# 改为 10 分钟攒批窗口
+# 创建部署包
+mkdir -p /tmp/glue-batch-trigger
+# （将上面的 Python 代码保存为 /tmp/glue-batch-trigger/index.py）
+cd /tmp/glue-batch-trigger && zip -j /tmp/glue-batch-trigger.zip index.py
+
+# 创建 Lambda 函数
+aws lambda create-function --region cn-north-1 \
+  --function-name glue-batch-etl-trigger \
+  --runtime python3.12 \
+  --handler index.lambda_handler \
+  --role arn:aws-cn:iam::456370280007:role/role_lambda_glue_trigger \
+  --zip-file fileb:///tmp/glue-batch-trigger.zip \
+  --timeout 30 --memory-size 128 \
+  --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=300}'
+
+# 创建 SQS → Lambda 事件源映射（关键：5 分钟攒批窗口）
+aws lambda create-event-source-mapping --region cn-north-1 \
+  --function-name glue-batch-etl-trigger \
+  --event-source-arn arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger \
+  --batch-size 10 \
+  --maximum-batching-window-in-seconds 300
+```
+
+### 7.7 调整攒批窗口
+
+攒批窗口由两层控制：
+
+| 层 | 参数 | 作用 |
+|---|------|------|
+| SQS Event Source Mapping | `MaximumBatchingWindowInSeconds` | 消息在 SQS 中积攒的最长时间 |
+| Lambda 代码 | `COOLDOWN_SECONDS` | 两次 Glue Job 启动的最短间隔 |
+
+```bash
+# 调整 SQS 攒批窗口（需要知道 event-source-mapping UUID）
+aws lambda list-event-source-mappings --function-name glue-batch-etl-trigger --region cn-north-1
+# 使用返回的 UUID：
+aws lambda update-event-source-mapping --region cn-north-1 \
+  --uuid <UUID> \
+  --maximum-batching-window-in-seconds 600  # 改为 10 分钟
+
+# 调整 Lambda cooldown
 aws lambda update-function-configuration --region cn-north-1 \
   --function-name glue-batch-etl-trigger \
   --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=600}'
+```
 
-# 改为 2 分钟（更实时，但 Glue 成本更高）
-aws lambda update-function-configuration --region cn-north-1 \
-  --function-name glue-batch-etl-trigger \
-  --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=120}'
+### 7.8 验证记录
+
+```
+✅ S3 上传 Parquet → SQS 收到消息 (NotVisible=1)
+✅ 5 分钟 batch window 到期 → Lambda 触发 (Triggered by: aws:sqs)
+✅ Lambda 检查 Glue 状态 → 启动 Glue Job
+✅ Glue Job SUCCEEDED → Athena 查询到新数据 (turbine_telemetry: 20 records)
 ```
 
 ---
@@ -1135,8 +1099,8 @@ ORDER BY 1 DESC;
 | 优化项 | 节省 | 方法 |
 |--------|------|------|
 | Glue Flex 执行 | ~50% Glue 费用 | `--execution-class FLEX`（使用空闲容量） |
-| 增大 cooldown 到 15min | ~67% Glue 费用 | `COOLDOWN_SECONDS=900`，延迟增大到 ~15 分钟 |
-| 增大 cooldown 到 1h | ~92% Glue 费用 | `COOLDOWN_SECONDS=3600`，延迟增大到 ~1 小时 |
+| 增大 batch window 到 15min | ~67% Glue 费用 | SQS `MaximumBatchingWindowInSeconds=900` |
+| 增大 batch window 到 1h | ~92% Glue 费用 | SQS `MaximumBatchingWindowInSeconds=3600` |
 | 关闭实时管道 | ~¥280/月 | 停用 DataCollectorAgent + Lambda，仅保留批量管道 |
 
 ---
@@ -1183,7 +1147,7 @@ Zone1 outbox
 | **Phase 4** | 验证 Parquet 数据正确到达 S3（Hive 分区） | Phase 3 |
 | **Phase 5** | 创建 Glue IAM 角色 + Lake Formation 授权 | Phase 1 |
 | **Phase 6** | 开发 Glue ETL 脚本，创建 Job，手动测试 | Phase 4, 5 |
-| **Phase 7** | 部署 Lambda 攒批触发器 + EventBridge S3 事件规则 | Phase 6 |
+| **Phase 7** | 创建 SQS 队列 + S3 事件通知 + Lambda 攒批触发器 | Phase 6 |
 | **Phase 8** | Athena 验证端到端数据正确性 | Phase 7 |
 | **Phase 9** | （可选）停用实时管道，切换到纯批量 | Phase 8 验证通过 |
 
