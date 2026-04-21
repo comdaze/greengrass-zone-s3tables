@@ -25,8 +25,9 @@
 ```
 Zone1 outbox (JSONL)
     ──SSH──→ Zone3 S3UploaderAgent（新组件）
-    ──aws s3 cp──→ S3 原始数据桶（Hive-style 分区）
-    ──EventBridge 定时触发──→ Glue Batch ETL
+    ──本地转 Parquet──→ 暂存 /tmp/s3-stage/
+    ──aws s3 cp──→ S3 原始数据桶（Parquet, Hive-style 分区）
+    ──S3 Event → EventBridge → Lambda（攒批触发）──→ Glue Batch ETL
     → S3 Tables（Iceberg 格式）
     → Athena 查询
 ```
@@ -39,8 +40,8 @@ Zone1 outbox (JSONL)
 │ Zone1 → Zone3               │       │ Zone1 → Zone3                    │
 │ DataCollectorAgent           │       │ S3UploaderAgent（新组件）         │
 │    ↓ MQTT                   │       │    ↓ aws s3 cp                   │
-│ IoT Core → Lambda (PyIceberg)│       │ S3 原始数据桶 (JSONL)            │
-│    ↓                        │       │    ↓ EventBridge 定时触发         │
+│ IoT Core → Lambda (PyIceberg)│       │ S3 原始数据桶 (Parquet)           │
+│    ↓                        │       │    ↓ S3 Event → Lambda 攒批触发   │
 │ S3 Tables (Iceberg)         │       │ Glue Batch ETL                   │
 │    ↓                        │       │    ↓                             │
 │ 实时告警 / 低延迟监控        │       │ S3 Tables (Iceberg) → 批量分析    │
@@ -60,7 +61,7 @@ Zone1 outbox (JSONL)
 
 | 维度 | 实时管道 | 批量管道 |
 |------|---------|---------|
-| 数据入湖延迟 | 秒级 | ~15 分钟 |
+| 数据入湖延迟 | 秒级 | ~5 分钟（攒批窗口） |
 | 月度成本（估） | ~485 RMB | ~190 RMB |
 | 适用场景 | 实时告警/监控 | 历史分析/报表 |
 
@@ -75,13 +76,18 @@ Zone1 outbox (JSONL)
 │                          AWS Cloud (cn-north-1)                          │
 │                                                                          │
 │  ┌──────────────────────┐                                                │
-│  │  S3 原始数据桶        │   EventBridge                                 │
-│  │  windpower-raw-data   │   Scheduler          ┌──────────────┐        │
-│  │  (JSONL, Hive 分区)   │──────(15 min)────────→│  Glue ETL    │        │
-│  └──────────────────────┘                        │  Batch Job   │        │
-│                                                  │  PySpark     │        │
-│                                                  └──────┬───────┘        │
-│                                                         │                │
+│  │  S3 原始数据桶        │   S3 Event                                    │
+│  │  windpower-raw-data   │─→EventBridge─→┌────────────────┐             │
+│  │  (Parquet, Hive 分区) │              │ Lambda 攒批触发  │             │
+│  └──────────────────────┘              │ (5min cooldown) │             │
+│                                         └───────┬────────┘             │
+│                                                  ↓                      │
+│                                         ┌──────────────┐               │
+│                                         │  Glue ETL    │               │
+│                                         │  Batch Job   │               │
+│                                         │  PySpark     │               │
+│                                         └──────┬───────┘               │
+│                                                │                        │
 │  ┌──────────────┐   ┌──────────────┐   ┌───────────────↓────────────┐  │
 │  │  S3 Tables   │   │   Athena     │   │   Glue Data Catalog        │  │
 │  │  (Iceberg)   │←──│  SQL 查询    │   │   s3tablescatalog          │  │
@@ -97,8 +103,8 @@ Zone1 outbox (JSONL)
 │  │  Greengrass Nucleus                                                │  │
 │  │  ├── S3UploaderAgent（新增：批量上传）                              │  │
 │  │  │   ├── SSH 读取一区 outbox (JSONL)                               │  │
-│  │  │   ├── 按 device_type + 日期 分组                                │  │
-│  │  │   └── aws s3 cp 上传到 S3 原始数据桶                            │  │
+│  │  │   ├── 按 device_type + 日期 分组 → 本地转 Parquet              │  │
+│  │  │   └── aws s3 cp Parquet 上传到 S3 原始数据桶                   │  │
 │  │  ├── DataCollectorAgent（已有：实时 MQTT 上传，保持不变）           │  │
 │  │  ├── Zone3TransferAgent（已有：组件传输 + 库存同步）               │  │
 │  │  └── 其他组件                                                      │  │
@@ -121,13 +127,13 @@ Zone1 outbox (JSONL)
 Zone1 WindpowerSimulator → /tmp/data-outbox/batch-{ts}.jsonl
     ──SSH cat──→ Zone3 S3UploaderAgent
     → 按 device_type + date 分组
-    → 本地 staging 写入分组 JSONL
+    → 本地 pyarrow 转 Parquet，暂存 /tmp/s3-stage/
     ──aws s3 cp──→ s3://windpower-raw-data-456370280007/raw/
-                   device_type=wind_turbine/year=2026/month=04/day=21/batch-{ts}.jsonl
-                   device_type=energy_storage/year=2026/month=04/day=21/batch-{ts}.jsonl
-                   device_type=grid_meter/year=2026/month=04/day=21/batch-{ts}.jsonl
-    ──EventBridge (15 min)──→ Glue ETL Job
-    → spark.read.json() → filter by device_type → append to Iceberg
+                   device_type=wind_turbine/year=2026/month=04/day=21/batch-{ts}.parquet
+                   device_type=energy_storage/year=2026/month=04/day=21/batch-{ts}.parquet
+                   device_type=grid_meter/year=2026/month=04/day=21/batch-{ts}.parquet
+    ──S3 Event → EventBridge → Lambda（5min cooldown）──→ Glue ETL Job
+    → DynamicFrame(format="parquet") → filter by device_type → append to Iceberg
     → S3 Tables: turbine_telemetry / ess_telemetry / grid_telemetry
 ```
 
@@ -155,8 +161,8 @@ s3://windpower-raw-data-456370280007/
     │   ├── year=2026/
     │   │   ├── month=04/
     │   │   │   ├── day=21/
-    │   │   │   │   ├── batch-20260421153045-WT.jsonl
-    │   │   │   │   └── batch-20260421153115-WT.jsonl
+    │   │   │   │   ├── batch-20260421153045-WT.parquet
+    │   │   │   │   └── batch-20260421153115-WT.parquet
     │   │   │   └── day=22/
     │   │   │       └── ...
     │   │   └── month=05/
@@ -164,23 +170,32 @@ s3://windpower-raw-data-456370280007/
     │   └── ...
     ├── device_type=energy_storage/
     │   └── year=2026/month=04/day=21/
-    │       └── batch-20260421153045-ESS.jsonl
+    │       └── batch-20260421153045-ESS.parquet
     └── device_type=grid_meter/
         └── year=2026/month=04/day=21/
-            └── batch-20260421153045-GRID.jsonl
+            └── batch-20260421153045-GRID.parquet
 ```
 
-每个 JSONL 文件包含同一 `device_type` 同一天的记录，每行一条 JSON：
+每个 Parquet 文件包含同一 `device_type` 同一天的记录，schema 全部为 STRING 类型：
 
-```json
-{"site_id":"SITE-HB-001","device_id":"WT-001","device_type":"wind_turbine","timestamp":"2026-04-21T15:30:45Z","location":"{...}","measurements":"{...}","status":"running","alarm_code":null}
-{"site_id":"SITE-HB-001","device_id":"WT-002","device_type":"wind_turbine","timestamp":"2026-04-21T15:30:45Z","location":"{...}","measurements":"{...}","status":"running","alarm_code":null}
-```
+| 列 | 类型 | 说明 |
+|---|------|------|
+| site_id | STRING | 场站 ID |
+| device_id | STRING | 设备 ID |
+| device_type | STRING | 设备类型 |
+| timestamp | STRING | ISO 8601 UTC |
+| location | STRING | JSON 字符串（lat/lon） |
+| measurements | STRING | JSON 字符串（遥测数据） |
+| status | STRING | 设备状态 |
+| alarm_code | STRING | 告警代码 |
+
+> **格式选型**：Zone1→Zone3 传输 JSONL 原始格式，Zone3 S3UploaderAgent 使用 pyarrow 本地转 Parquet 后上传。
+> Zone3 为 t3.large (8GB)，pyarrow 运行无压力。Parquet 相比 JSONL 压缩率更高、Glue 读取更快。
 
 ### 3.3 生命周期规则
 
 ```bash
-# 原始 JSONL 保留 30 天后自动删除（Glue 已写入 Iceberg，原始数据可清理）
+# 原始 Parquet 保留 30 天后自动删除（Glue 已写入 Iceberg，原始数据可清理）
 aws s3api put-bucket-lifecycle-configuration \
   --bucket windpower-raw-data-456370280007 \
   --lifecycle-configuration '{
@@ -200,24 +215,29 @@ aws s3api put-bucket-lifecycle-configuration \
 ### 4.1 设计要点
 
 - **Zone-aware**：仅在 `GG_ZONE=gateway`（Zone3）上运行
-- **SSH 读取**：复用 DataCollectorAgent 的 SSH helpers 模式
+- **SSH 读取**：复用 DataCollectorAgent 的 SSH helpers 模式，从 Zone1 读取 JSONL 原始数据
+- **JSONL → Parquet 转换**：Zone3 (t3.large 8GB) 使用 pyarrow 将 JSONL 转为 Parquet 后上传
 - **不删除 outbox 文件**：由 DataCollectorAgent 负责删除，避免冲突
 - **Marker 去重**：复用 Zone3TransferAgent 的 MARKER_DIR 模式，已上传的文件不重复处理
-- **Staging**：先写本地临时目录，再上传 S3，避免竞态条件
+- **Staging**：先写本地 Parquet 到 /tmp/s3-upload-stage/，再上传 S3
 - **S3 上传**：通过 `aws s3 cp` 命令，Greengrass TES 提供临时凭证
+- **QuestDB 写入**（可选）：同时将数据写入 Zone3 本地 QuestDB 供时序查询
 
 ### 4.2 代码：s3-uploader-agent-1.0.0.py
 
 ```python
 #!/usr/bin/env python3
 """
-S3UploaderAgent v1.0.0 — 批量数据上传组件（zone-aware）
-GG_ZONE=gateway → SSH 读取一区 outbox → 分组 → 上传 S3（Hive-style 分区）
+S3UploaderAgent v1.1.0 — 批量数据上传组件（zone-aware）
+GG_ZONE=gateway → SSH 读取一区 outbox (JSONL) → 本地转 Parquet → 上传 S3
 GG_ZONE=edge    → idle
 
 与 DataCollectorAgent 并行运行：
 - 本组件读取 outbox 文件但不删除（DataCollectorAgent 负责删除）
 - 使用 marker 文件追踪已上传的文件，避免重复上传
+- Zone3 (t3.large 8GB) 使用 pyarrow 将 JSONL 转为 Parquet 后上传
+
+依赖: pip install pyarrow (Zone3 上安装)
 """
 import json
 import os
@@ -225,6 +245,8 @@ import subprocess
 import time
 from datetime import datetime, timezone
 from collections import defaultdict
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 # ─── 配置 ───
 GG_ZONE = os.environ.get("GG_ZONE", "")
@@ -238,7 +260,19 @@ MARKER_DIR = "/tmp/s3-upload-markers"
 POLL_INTERVAL = 30
 REGION = "cn-north-1"
 
-LOG = "[S3UploaderAgent v1.0.0]"
+LOG = "[S3UploaderAgent v1.1.0]"
+
+# Parquet schema — 全 STRING 类型，与 Iceberg 表 schema 一致
+PARQUET_SCHEMA = pa.schema([
+    ("site_id", pa.string()),
+    ("device_id", pa.string()),
+    ("device_type", pa.string()),
+    ("timestamp", pa.string()),
+    ("location", pa.string()),
+    ("measurements", pa.string()),
+    ("status", pa.string()),
+    ("alarm_code", pa.string()),
+])
 
 os.makedirs(STAGE_DIR, exist_ok=True)
 os.makedirs(MARKER_DIR, exist_ok=True)
@@ -273,17 +307,14 @@ def ssh_read_file(filepath):
 
 # ─── Marker 去重（复用 Zone3TransferAgent 模式）───
 def is_uploaded(filename):
-    marker = os.path.join(MARKER_DIR, os.path.basename(filename))
-    return os.path.exists(marker)
+    return os.path.exists(os.path.join(MARKER_DIR, os.path.basename(filename)))
 
 
 def mark_uploaded(filename):
-    marker = os.path.join(MARKER_DIR, os.path.basename(filename))
-    open(marker, "w").close()
+    open(os.path.join(MARKER_DIR, os.path.basename(filename)), "w").close()
 
 
 def cleanup_old_markers(max_age_hours=48):
-    """清理超过 48 小时的旧 marker 文件"""
     now = time.time()
     for f in os.listdir(MARKER_DIR):
         path = os.path.join(MARKER_DIR, f)
@@ -291,9 +322,9 @@ def cleanup_old_markers(max_age_hours=48):
             os.remove(path)
 
 
-# ─── 分组与上传 ───
+# ─── 分组、转 Parquet、上传 ───
 def group_records(content):
-    """解析 JSONL 内容，按 (device_type, date) 分组"""
+    """解析 JSONL 内容，按 (device_type, date) 分组为 dict 列表"""
     groups = defaultdict(list)
     for line in content.strip().split("\n"):
         if not line.strip():
@@ -302,21 +333,26 @@ def group_records(content):
             record = json.loads(line)
             device_type = record.get("device_type", "unknown")
             ts = record.get("timestamp", "")
-            # 解析日期部分（支持多种时间格式）
             date_str = ts[:10] if len(ts) >= 10 else datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            groups[(device_type, date_str)].append(line)
+            groups[(device_type, date_str)].append(record)
         except (json.JSONDecodeError, ValueError):
             print(f"{LOG} Invalid record: {line[:100]}", flush=True)
     return groups
 
 
+def records_to_parquet(records, output_path):
+    """将 dict 列表转为 Parquet 文件（全 STRING 列）"""
+    arrays = {}
+    for col in PARQUET_SCHEMA.names:
+        arrays[col] = [str(r.get(col, "")) if r.get(col) is not None else "" for r in records]
+    table = pa.table(arrays, schema=PARQUET_SCHEMA)
+    pq.write_table(table, output_path)
+    return len(records)
+
+
 def upload_to_s3(local_path, s3_key):
-    """使用 aws s3 cp 上传文件到 S3"""
     s3_uri = f"s3://{S3_BUCKET}/{s3_key}"
-    cmd = [
-        "aws", "s3", "cp", local_path, s3_uri,
-        "--region", REGION, "--quiet"
-    ]
+    cmd = ["aws", "s3", "cp", local_path, s3_uri, "--region", REGION, "--quiet"]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if result.returncode == 0:
         print(f"{LOG} Uploaded: {s3_key}", flush=True)
@@ -326,52 +362,44 @@ def upload_to_s3(local_path, s3_key):
 
 
 def process_file(filepath):
-    """处理一个 outbox 文件：读取 → 分组 → 上传 S3"""
+    """处理一个 outbox 文件：读取 JSONL → 分组 → 转 Parquet → 上传 S3"""
     content = ssh_read_file(filepath)
     if not content:
         return False
 
     groups = group_records(content)
     if not groups:
-        return True  # 空内容视为成功
+        return True
 
     batch_ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
     all_ok = True
 
     for (device_type, date_str), records in groups.items():
-        # 解析日期
         try:
             dt = datetime.strptime(date_str, "%Y-%m-%d")
             year, month, day = dt.year, f"{dt.month:02d}", f"{dt.day:02d}"
         except ValueError:
             year, month, day = "unknown", "00", "00"
 
-        # 设备类型缩写（用于文件名）
-        type_short = {
-            "wind_turbine": "WT",
-            "energy_storage": "ESS",
-            "grid_meter": "GRID",
-        }.get(device_type, "UNK")
+        type_short = {"wind_turbine": "WT", "energy_storage": "ESS",
+                       "grid_meter": "GRID"}.get(device_type, "UNK")
 
-        # 写入 staging
-        stage_name = f"batch-{batch_ts}-{type_short}.jsonl"
+        # 写入 Parquet staging 文件
+        stage_name = f"batch-{batch_ts}-{type_short}.parquet"
         stage_path = os.path.join(STAGE_DIR, stage_name)
-        with open(stage_path, "w") as f:
-            f.write("\n".join(records) + "\n")
+        count = records_to_parquet(records, stage_path)
 
         # S3 key（Hive-style 分区）
-        s3_key = (
-            f"raw/device_type={device_type}"
-            f"/year={year}/month={month}/day={day}"
-            f"/{stage_name}"
-        )
+        s3_key = (f"raw/device_type={device_type}"
+                  f"/year={year}/month={month}/day={day}/{stage_name}")
 
         ok = upload_to_s3(stage_path, s3_key)
-        # 清理 staging 文件
         if os.path.exists(stage_path):
             os.remove(stage_path)
 
-        if not ok:
+        if ok:
+            print(f"{LOG} {count} records → {s3_key}", flush=True)
+        else:
             all_ok = False
 
     return all_ok
@@ -387,7 +415,7 @@ def main():
             time.sleep(3600)
 
     print(f"{LOG} Gateway mode - polling Zone1 {ZONE1_IP}:{OUTBOX_DIR}", flush=True)
-    print(f"{LOG} Uploading to s3://{S3_BUCKET}/raw/", flush=True)
+    print(f"{LOG} Uploading Parquet to s3://{S3_BUCKET}/raw/", flush=True)
 
     loop_count = 0
     while True:
@@ -403,7 +431,6 @@ def main():
                     mark_uploaded(filename)
                     print(f"{LOG} Done: {filename}", flush=True)
 
-            # 每 100 轮清理一次旧 marker
             loop_count += 1
             if loop_count % 100 == 0:
                 cleanup_old_markers()
@@ -452,9 +479,9 @@ Manifests:
 ### 5.1 设计要点
 
 - **Glue 5.0**（必须，4.0 不支持 S3 Tables）：原生支持 Apache Iceberg + S3 Tables REST catalog
-- **PySpark**：DynamicFrame 读取 JSONL → 按 `device_type` 分流 → `writeTo().append()` 到 Iceberg 表
+- **PySpark**：DynamicFrame 读取 Parquet → 按 `device_type` 分流 → `writeTo().append()` 到 Iceberg 表
 - **Job Bookmark**：Glue 自动追踪已处理的 S3 文件，避免重复写入
-- **EventBridge 定时触发**：每 15 分钟运行一次
+- **S3 事件触发**：S3 PutObject → EventBridge → Lambda（攒批 cooldown）→ Glue Job
 - **最小资源**：2x G.1X workers（~160 MB/天数据量不需要更多）
 
 ### 5.2 Glue ETL 脚本（已验证）
@@ -463,9 +490,9 @@ Manifests:
 
 ```python
 """
-Glue Batch ETL: S3 JSONL (Hive 分区) → S3 Tables (Iceberg)
-触发方式: EventBridge Scheduler, 每 15 分钟
-输入: s3://windpower-raw-data-456370280007/raw/
+Glue Batch ETL: S3 Parquet (Hive 分区) → S3 Tables (Iceberg)
+触发方式: S3 Event → EventBridge → Lambda (攒批 cooldown 5min) → Glue Job
+输入: s3://windpower-raw-data-456370280007/raw/ (Parquet, 全 STRING 列)
 输出: S3 Tables windpower-batch-data / telemetry / {turbine|ess|grid}_telemetry
 
 关键配置:
@@ -504,10 +531,10 @@ TABLE_MAP = {
     "grid_meter": "grid_telemetry",
 }
 
-# 使用 Glue DynamicFrame 读取新文件（支持 Job Bookmark）
+# 使用 Glue DynamicFrame 读取新 Parquet 文件（支持 Job Bookmark）
 dynamic_frame = glueContext.create_dynamic_frame.from_options(
     connection_type="s3",
-    format="json",
+    format="parquet",
     connection_options={
         "paths": [S3_RAW_PATH],
         "recurse": True,
@@ -547,19 +574,16 @@ for table_name in TABLE_MAP.values():
         print(f"CREATE TABLE {table_name} note: {e}")
 
 # 按 device_type 分流写入对应 Iceberg 表
+# Parquet 已是全 STRING 列，无需 to_json() 转换
 for device_type, table_name in TABLE_MAP.items():
     filtered = df.filter(col("device_type") == device_type)
     count = filtered.count()
     if count == 0:
         continue
 
-    # struct 字段转 JSON 字符串, 匹配 Iceberg 表的 STRING 列
-    output = filtered.selectExpr(
+    output = filtered.select(
         "site_id", "device_id", "device_type", "timestamp",
-        "to_json(location) as location",
-        "to_json(measurements) as measurements",
-        "status",
-        "CAST(alarm_code AS STRING) as alarm_code"
+        "location", "measurements", "status", "alarm_code"
     )
 
     iceberg_table = f"{CATALOG_NAME}.{DATABASE}.{table_name}"
@@ -573,8 +597,10 @@ job.commit()
 
 ### 5.3 上传 ETL 脚本到 S3
 
+> **注意**：S3 脚本路径和 Glue Job 名称沿用 `jsonl` 命名（历史原因），实际脚本已改为读取 Parquet 格式。本地文件已重命名为 `etl_parquet_to_iceberg.py`。
+
 ```bash
-aws s3 cp glue/batch-etl/etl_jsonl_to_iceberg.py \
+aws s3 cp glue/batch-etl/etl_parquet_to_iceberg.py \
   s3://iec104-greengrass-components-1769048317/glue-scripts/etl_jsonl_to_iceberg.py \
   --region cn-north-1
 ```
@@ -788,59 +814,227 @@ aws iam put-role-policy \
 
 ---
 
-## 7. EventBridge 定时触发
+## 7. S3 事件触发（攒批模式）
 
-### 7.1 创建定时规则
+### 7.1 触发机制设计
 
-```bash
-# 每 15 分钟触发一次 Glue ETL Job
-aws events put-rule --region cn-north-1 \
-  --name rule_batch_etl_schedule \
-  --schedule-expression "rate(15 minutes)" \
-  --state ENABLED \
-  --description "Trigger Glue batch ETL every 15 minutes"
+```
+S3 PutObject (raw/*.parquet)
+    → EventBridge Rule（匹配 s3:ObjectCreated）
+    → Lambda（glue-batch-etl-trigger）
+        ├── 检查 Glue Job 是否正在运行
+        ├── 检查距上次启动是否超过 COOLDOWN（5 分钟）
+        ├── 未满足 → 跳过（等待下一个 S3 事件再检查）
+        └── 满足 → 启动 Glue Job（Job Bookmark 自动处理增量文件）
 ```
 
-### 7.2 配置 Glue Job 触发器
+**攒批原理**：
+- S3UploaderAgent 每 30 秒上传一批文件，每次上传都会触发 Lambda
+- Lambda 通过 **cooldown 机制**（默认 5 分钟）避免频繁启动 Glue Job
+- cooldown 期间积累的文件由下一次 Glue Job 通过 Job Bookmark 批量处理
+- 效果：~5 分钟攒批窗口，Glue Job 每次处理 ~10 批数据
 
-> **注意**：EventBridge 不能直接调用 `glue:StartJobRun`，需要通过 Glue Trigger 或 Lambda 中转。推荐使用 **Glue Scheduled Trigger**（更简单）。
+### 7.2 前置条件：S3 桶启用 EventBridge 通知
 
 ```bash
-# 方式 A：使用 Glue 自带的定时触发器（推荐）
-aws glue create-trigger --region cn-north-1 \
-  --name trigger_batch_etl_15min \
-  --type SCHEDULED \
-  --schedule "cron(0/15 * * * ? *)" \
-  --actions '[{
-    "JobName": "batch-etl-jsonl-to-iceberg"
-  }]' \
-  --start-on-creation
+# 3.1 节已配置，确认即可
+aws s3api get-bucket-notification-configuration \
+  --bucket windpower-raw-data-456370280007 \
+  --region cn-north-1
+# 应包含 "EventBridgeConfiguration": {}
 ```
 
-```bash
-# 方式 B：EventBridge → Lambda → Glue StartJobRun（更灵活，可加判断逻辑）
-# 如果需要在启动前检查是否有新文件，使用此方式
+### 7.3 Lambda 攒批触发器
 
-# Lambda 代码（简单触发器）
-cat > /tmp/glue-trigger-lambda.py << 'PYEOF'
+```python
+# lambda/glue-batch-trigger/index.py
 import boto3
+import time
+import os
 
 glue = boto3.client("glue")
 
+JOB_NAME = os.environ.get("GLUE_JOB_NAME", "batch-etl-jsonl-to-iceberg")
+COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "300"))  # 5 分钟
+
+
 def lambda_handler(event, context):
-    response = glue.start_job_run(JobName="batch-etl-jsonl-to-iceberg")
-    return {"statusCode": 200, "jobRunId": response["JobRunId"]}
+    """S3 事件触发，攒批启动 Glue ETL Job。
+
+    攒批逻辑：
+    1. 如果 Glue Job 正在运行 → 跳过（运行中的 Job 会处理已有文件）
+    2. 如果上次 Job 启动时间 < COOLDOWN → 跳过（等攒批窗口结束）
+    3. 否则 → 启动新的 Glue Job Run
+    """
+    # 检查最近的 Job Run 状态
+    try:
+        runs = glue.get_job_runs(JobName=JOB_NAME, MaxResults=1)
+        if runs["JobRuns"]:
+            latest = runs["JobRuns"][0]
+            status = latest["JobRunState"]
+
+            # Job 正在运行，跳过
+            if status in ("STARTING", "RUNNING", "STOPPING"):
+                print(f"Job {JOB_NAME} is {status}, skipping")
+                return {"triggered": False, "reason": f"job_{status.lower()}"}
+
+            # Cooldown 检查：上次启动时间距今是否超过阈值
+            started = latest["StartedOn"].timestamp()
+            elapsed = time.time() - started
+            if elapsed < COOLDOWN_SECONDS:
+                remaining = int(COOLDOWN_SECONDS - elapsed)
+                print(f"Cooldown: {remaining}s remaining, skipping")
+                return {"triggered": False, "reason": "cooldown", "remaining_seconds": remaining}
+    except Exception as e:
+        print(f"Error checking job runs: {e}")
+        # 查询失败时仍尝试启动
+
+    # 启动 Glue Job
+    try:
+        response = glue.start_job_run(JobName=JOB_NAME)
+        run_id = response["JobRunId"]
+        print(f"Started {JOB_NAME}: {run_id}")
+        return {"triggered": True, "jobRunId": run_id}
+    except glue.exceptions.ConcurrentRunsExceededException:
+        print(f"Concurrent run limit reached, skipping")
+        return {"triggered": False, "reason": "concurrent_limit"}
+    except Exception as e:
+        print(f"Failed to start job: {e}")
+        raise
+```
+
+### 7.4 部署 Lambda
+
+```bash
+# 创建部署包
+mkdir -p /tmp/glue-batch-trigger
+cat > /tmp/glue-batch-trigger/index.py << 'PYEOF'
+import boto3, time, os
+
+glue = boto3.client("glue")
+JOB_NAME = os.environ.get("GLUE_JOB_NAME", "batch-etl-jsonl-to-iceberg")
+COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "300"))
+
+def lambda_handler(event, context):
+    try:
+        runs = glue.get_job_runs(JobName=JOB_NAME, MaxResults=1)
+        if runs["JobRuns"]:
+            latest = runs["JobRuns"][0]
+            status = latest["JobRunState"]
+            if status in ("STARTING", "RUNNING", "STOPPING"):
+                print(f"Job is {status}, skipping")
+                return {"triggered": False, "reason": f"job_{status.lower()}"}
+            elapsed = time.time() - latest["StartedOn"].timestamp()
+            if elapsed < COOLDOWN_SECONDS:
+                print(f"Cooldown: {int(COOLDOWN_SECONDS - elapsed)}s remaining")
+                return {"triggered": False, "reason": "cooldown"}
+    except Exception as e:
+        print(f"Check failed: {e}")
+    try:
+        resp = glue.start_job_run(JobName=JOB_NAME)
+        print(f"Started: {resp['JobRunId']}")
+        return {"triggered": True, "jobRunId": resp["JobRunId"]}
+    except glue.exceptions.ConcurrentRunsExceededException:
+        return {"triggered": False, "reason": "concurrent_limit"}
 PYEOF
 
-cd /tmp && zip -j glue-trigger-lambda.zip glue-trigger-lambda.py
+cd /tmp/glue-batch-trigger && zip -j /tmp/glue-batch-trigger.zip index.py
 
+# 创建 Lambda 函数
 aws lambda create-function --region cn-north-1 \
   --function-name glue-batch-etl-trigger \
   --runtime python3.12 \
-  --handler glue-trigger-lambda.lambda_handler \
+  --handler index.lambda_handler \
   --role arn:aws-cn:iam::456370280007:role/role_lambda_glue_trigger \
-  --zip-file fileb:///tmp/glue-trigger-lambda.zip \
-  --timeout 30 --memory-size 128
+  --zip-file fileb:///tmp/glue-batch-trigger.zip \
+  --timeout 30 --memory-size 128 \
+  --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=300}'
+```
+
+### 7.5 创建 EventBridge 规则
+
+```bash
+# 创建规则：匹配 S3 PutObject 事件
+aws events put-rule --region cn-north-1 \
+  --name rule_s3_raw_to_glue_etl \
+  --state ENABLED \
+  --description "S3 raw Parquet upload triggers Glue ETL (with cooldown)" \
+  --event-pattern '{
+    "source": ["aws.s3"],
+    "detail-type": ["Object Created"],
+    "detail": {
+      "bucket": {"name": ["windpower-raw-data-456370280007"]},
+      "object": {"key": [{"prefix": "raw/"}]}
+    }
+  }'
+
+# 添加 Lambda 作为目标
+aws events put-targets --region cn-north-1 \
+  --rule rule_s3_raw_to_glue_etl \
+  --targets '[{
+    "Id": "glue-batch-trigger",
+    "Arn": "arn:aws-cn:lambda:cn-north-1:456370280007:function:glue-batch-etl-trigger"
+  }]'
+
+# 授权 EventBridge 调用 Lambda
+aws lambda add-permission --region cn-north-1 \
+  --function-name glue-batch-etl-trigger \
+  --statement-id eventbridge-s3-trigger \
+  --action lambda:InvokeFunction \
+  --principal events.amazonaws.com \
+  --source-arn arn:aws-cn:events:cn-north-1:456370280007:rule/rule_s3_raw_to_glue_etl
+```
+
+### 7.6 Lambda IAM 角色
+
+```bash
+# 创建角色（如果尚未创建）
+aws iam create-role --region cn-north-1 \
+  --role-name role_lambda_glue_trigger \
+  --assume-role-policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [{
+      "Effect": "Allow",
+      "Principal": {"Service": "lambda.amazonaws.com"},
+      "Action": "sts:AssumeRole"
+    }]
+  }'
+
+# 附加权限：CloudWatch Logs + Glue Job 操作
+aws iam put-role-policy --region cn-north-1 \
+  --role-name role_lambda_glue_trigger \
+  --policy-name glue-trigger-policy \
+  --policy-document '{
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
+        "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"
+      },
+      {
+        "Effect": "Allow",
+        "Action": ["glue:StartJobRun", "glue:GetJobRuns"],
+        "Resource": "arn:aws-cn:glue:cn-north-1:456370280007:job/batch-etl-jsonl-to-iceberg"
+      }
+    ]
+  }'
+```
+
+### 7.7 调整攒批窗口
+
+通过环境变量 `COOLDOWN_SECONDS` 控制攒批时间：
+
+```bash
+# 改为 10 分钟攒批窗口
+aws lambda update-function-configuration --region cn-north-1 \
+  --function-name glue-batch-etl-trigger \
+  --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=600}'
+
+# 改为 2 分钟（更实时，但 Glue 成本更高）
+aws lambda update-function-configuration --region cn-north-1 \
+  --function-name glue-batch-etl-trigger \
+  --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=120}'
 ```
 
 ---
@@ -857,7 +1051,8 @@ aws s3 ls s3://windpower-raw-data-456370280007/raw/ --recursive --region cn-nort
 aws s3 ls s3://windpower-raw-data-456370280007/raw/device_type=wind_turbine/year=2026/month=04/day=21/
 
 # 下载一个文件检查内容
-aws s3 cp s3://windpower-raw-data-456370280007/raw/device_type=wind_turbine/year=2026/month=04/day=21/batch-20260421153045-WT.jsonl - | head -5
+aws s3 cp s3://windpower-raw-data-456370280007/raw/device_type=wind_turbine/year=2026/month=04/day=21/batch-20260421153045-WT.parquet /tmp/check.parquet
+python3 -c "import pyarrow.parquet as pq; t=pq.read_table('/tmp/check.parquet'); print(t.to_pandas().head())"
 ```
 
 ### 8.2 验证 Glue ETL 结果
@@ -896,7 +1091,7 @@ ORDER BY 1 DESC;
 1. 确认 Zone1 WindpowerSimulator 正在生成数据到 `/tmp/data-outbox/`
 2. 确认 Zone3 S3UploaderAgent 日志显示上传成功
 3. 检查 S3 原始数据桶有新文件（Hive 分区结构正确）
-4. 手动运行 Glue ETL Job 或等待 15 分钟自动触发
+4. S3 上传事件自动触发 Glue ETL Job（或手动 `aws glue start-job-run`）
 5. Glue Job 状态为 SUCCEEDED
 6. Athena 查询到新数据
 
@@ -924,20 +1119,24 @@ ORDER BY 1 DESC;
 |------|------|--------|
 | S3 原始数据存储 | ~5 GB (30 天保留) | ~¥1 |
 | S3 PUT 请求 | ~86K 次/月 | ~¥0.5 |
-| Glue ETL | 96 次/天 × 30 天 = 2880 次, 每次 ~1 min, 2 DPU | ~¥180 |
+| Lambda (攒批触发) | ~86K 调用, 128MB, <1s | ~¥0 (免费额度内) |
+| Glue ETL | ~288 次/天 × 30 天 = 8640 次, 每次 ~1 min, 2 DPU | ~¥540 |
 | S3 Tables 存储 | ~5 GB | ~¥5 |
 | Athena 查询 | ~10 GB 扫描 | ~¥50 |
 | QuickSight | 1 用户 | ~¥150 |
-| **合计** | | **~¥387/月** |
+| **合计** | | **~¥747/月** |
 
-> **注意**：如果 Glue ETL 单次运行时间 < 1 分钟（数据量小），实际 Glue 费用可能更低。Glue 按 DPU-second 计费，最低 1 分钟。
+> **注意**：5 分钟 cooldown 下每天最多 288 次 Glue 启动，实际次数取决于数据上传频率。
+> 无数据时不会触发（S3 事件驱动），假期/停机时 Glue 费用为零。
+> Glue 按 DPU-second 计费，最低 1 分钟。通过增大 cooldown 可显著降低成本（见 9.2）。
 
 ### 9.2 成本优化建议
 
 | 优化项 | 节省 | 方法 |
 |--------|------|------|
 | Glue Flex 执行 | ~50% Glue 费用 | `--execution-class FLEX`（使用空闲容量） |
-| 降低触发频率 | ~75% Glue 费用 | 改为每小时触发（延迟增大到 1 小时） |
+| 增大 cooldown 到 15min | ~67% Glue 费用 | `COOLDOWN_SECONDS=900`，延迟增大到 ~15 分钟 |
+| 增大 cooldown 到 1h | ~92% Glue 费用 | `COOLDOWN_SECONDS=3600`，延迟增大到 ~1 小时 |
 | 关闭实时管道 | ~¥280/月 | 停用 DataCollectorAgent + Lambda，仅保留批量管道 |
 
 ---
@@ -981,10 +1180,10 @@ Zone1 outbox
 | **Phase 1** | 创建 S3 原始数据桶 + 生命周期规则 | AWS 账号权限 |
 | **Phase 2** | 更新 Greengrass TES 角色（S3 PutObject 权限） | Phase 1 |
 | **Phase 3** | 开发 S3UploaderAgent 组件，部署到 Zone3 | Phase 2 |
-| **Phase 4** | 验证 JSONL 数据正确到达 S3（Hive 分区） | Phase 3 |
+| **Phase 4** | 验证 Parquet 数据正确到达 S3（Hive 分区） | Phase 3 |
 | **Phase 5** | 创建 Glue IAM 角色 + Lake Formation 授权 | Phase 1 |
 | **Phase 6** | 开发 Glue ETL 脚本，创建 Job，手动测试 | Phase 4, 5 |
-| **Phase 7** | 配置定时触发（Glue Trigger 或 EventBridge） | Phase 6 |
+| **Phase 7** | 部署 Lambda 攒批触发器 + EventBridge S3 事件规则 | Phase 6 |
 | **Phase 8** | Athena 验证端到端数据正确性 | Phase 7 |
 | **Phase 9** | （可选）停用实时管道，切换到纯批量 | Phase 8 验证通过 |
 
@@ -1020,7 +1219,7 @@ Zone1 outbox
 
 - Bookmark 按文件路径追踪，Hive 分区路径变化不影响
 - 如果需要重新处理历史数据，重置 bookmark：`aws glue reset-job-bookmark --job-name batch-etl-jsonl-to-iceberg`
-- Bookmark 只在 `create_dynamic_frame.from_options()` 中生效，`spark.read.json()` 不支持
+- Bookmark 只在 `create_dynamic_frame.from_options()` 中生效，`spark.read.parquet()` 不支持
 
 ### 12.3 S3UploaderAgent 与 DataCollectorAgent 竞态
 

@@ -1,14 +1,13 @@
 """
-Glue Batch ETL: JSONL → S3 Tables (Iceberg)
-Reads JSONL files from S3 raw bucket, routes by device_type to Iceberg tables.
+Glue Batch ETL: Parquet → S3 Tables (Iceberg)
+Reads Parquet files from S3 raw bucket, routes by device_type to Iceberg tables.
 Uses Job Bookmark to track processed files.
 
 Requires Glue 5.0+ with S3 Tables catalog configured via --conf job parameters.
 """
 import sys
 from pyspark.context import SparkContext
-from pyspark.sql.functions import col, to_json, struct
-from pyspark.sql.types import StringType
+from pyspark.sql.functions import col
 from awsglue.context import GlueContext
 from awsglue.job import Job
 from awsglue.utils import getResolvedOptions
@@ -36,10 +35,10 @@ TABLE_MAP = {
     "grid_meter": "grid_telemetry",
 }
 
-# Read new JSONL files using DynamicFrame (supports Job Bookmark)
+# Read new Parquet files using DynamicFrame (supports Job Bookmark)
 dynamic_frame = glueContext.create_dynamic_frame.from_options(
     connection_type="s3",
-    format="json",
+    format="parquet",
     connection_options={
         "paths": [S3_RAW_PATH],
         "recurse": True,
@@ -57,15 +56,6 @@ if df.count() == 0:
 record_count = df.count()
 print(f"Processing {record_count} records")
 df.printSchema()
-
-# Debug: check table schema
-try:
-    desc = spark.sql(f"DESCRIBE TABLE {CATALOG_NAME}.{DATABASE}.turbine_telemetry")
-    print("=== turbine_telemetry schema ===")
-    desc.show(truncate=False)
-except Exception as e:
-    print(f"DESCRIBE TABLE failed: {e}")
-    print("Table might be empty (no schema). Will create with schema.")
 
 # Ensure tables exist with proper schema via CREATE TABLE IF NOT EXISTS
 CREATE_TABLE_SQL = """
@@ -96,13 +86,10 @@ for device_type, table_name in TABLE_MAP.items():
     if count == 0:
         continue
 
-    # Convert struct fields to JSON strings for Iceberg STRING columns
-    output = filtered.selectExpr(
+    # Parquet already has all STRING columns, select directly
+    output = filtered.select(
         "site_id", "device_id", "device_type", "timestamp",
-        "to_json(location) as location",
-        "to_json(measurements) as measurements",
-        "status",
-        "CAST(alarm_code AS STRING) as alarm_code"
+        "location", "measurements", "status", "alarm_code"
     )
 
     iceberg_table = f"{CATALOG_NAME}.{DATABASE}.{table_name}"
