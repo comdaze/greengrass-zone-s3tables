@@ -495,24 +495,57 @@ while True:
 | `.deployed` 标记 | 用 `recipe.yaml.deployed` 标记已部署，避免重复部署 |
 | 错误截断 | `str(error)[:200]` 防止 status.json 过大 |
 
-#### 4.4.2 三区 TransferAgent（v1.4.0 完整实现）
+#### 4.4.2 三区 TransferAgent（v1.5.1 完整实现）
 
-实际部署的 TransferAgent v1.4.0 包含正向组件传输、反向状态同步、全量盘点三大功能，并修复了 IPC 连接内存泄漏问题：
+实际部署的 TransferAgent v1.5.1 包含正向组件传输（仅 edge 组件）、反向状态同步、全量盘点三大功能：
 
 ```python
 import time, os, subprocess, glob, shutil, json, re
 
 ARTIFACTS_DIR = '/greengrass/v2/packages/artifacts'
+RECIPES_DIR = '/greengrass/v2/packages/recipes'
 ZONE1_IP = '10.0.2.40'
 SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
 MARKER_DIR = '/tmp/transfer-markers'
 STAGE_DIR = '/tmp/transfer-stage'
 MQTT_TOPIC = 'greengrass/inner-zone/deploy-status'
-LOG = '[Zone3TransferAgent v1.4.0]'
+LOG = '[Zone3TransferAgent v1.5.1]'
 INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
+
+# Gateway-only 组件，不转发到一区
+# DataCollectorAgent: gateway, SSH 读一区数据 → MQTT 上报
+# S3UploaderAgent: gateway, SSH 读一区 outbox → S3 上传
+# Zone3TransferAgent: 三区专有，管理转发链路本身
+INFRA_SKIP = {'TransferAgent', 'DataCollectorAgent', 'S3UploaderAgent'}
 
 os.makedirs(MARKER_DIR, exist_ok=True)
 os.makedirs(STAGE_DIR, exist_ok=True)
+
+# --- Zone 过滤：读 recipe 判断组件是否仅在 gateway 运行 ---
+def is_gateway_component(comp_name):
+    """两层过滤: 1. 已知 gateway 组件名 2. Recipe 中 ggZone=gateway"""
+    short = comp_name.split('.')[-1]
+    for skip in INFRA_SKIP:
+        if skip in short:
+            return True
+    try:
+        for f in os.listdir(RECIPES_DIR):
+            if not f.endswith('.recipe.yaml'):
+                continue
+            path = os.path.join(RECIPES_DIR, f)
+            with open(path) as fh:
+                content = fh.read()
+            if f'ComponentName: "{comp_name}"' not in content and \
+               f"ComponentName: '{comp_name}'" not in content and \
+               f'ComponentName: {comp_name}' not in content:
+                continue
+            m = re.search(r'ggZone:\s*["\']?(gateway)["\']?', content)
+            if m:
+                return True
+            return False
+    except Exception:
+        pass
+    return False
 
 # --- IPC 单例模式（修复内存泄漏）---
 ipc_client = None
@@ -640,8 +673,12 @@ def sync_deploy_status():
 loop_count = 0
 while True:
     try:
-        # 正向: 传输新组件到一区（省略，见完整代码）
-        # ...
+        # 正向: 传输新组件到一区（仅 edge 组件）
+        for comp_dir in glob.glob(f'{ARTIFACTS_DIR}/com.example.*/'):
+            comp_name = os.path.basename(comp_dir.rstrip('/'))
+            if is_gateway_component(comp_name):
+                continue
+            # ... 转发逻辑（见完整代码 zone3-transfer-agent-1.5.0.py）
 
         # 反向: 同步部署事件状态
         sync_deploy_status()
@@ -657,17 +694,29 @@ while True:
         time.sleep(5)
 ```
 
-**相比初始设计的关键改进**：
+**组件区域划分**：
+
+| 组件 | 运行区域 | 是否转发到一区 | 说明 |
+|------|---------|--------------|------|
+| WindpowerSimulator | 一区 (edge) | ✅ 转发 | 业务组件，产生遥测数据 |
+| Zone1DeployAgent | 一区 (edge) | ✅ 转发 | 管理一区本地部署 |
+| ControlAgent | 一区 (edge) | ✅ 转发 | 接收控制命令 |
+| DataCollectorAgent | 三区 (gateway) | ❌ 跳过 | SSH 读一区数据 → MQTT 上报 |
+| S3UploaderAgent | 三区 (gateway) | ❌ 跳过 | SSH 读一区 outbox → S3 上传 |
+| Zone3TransferAgent | 三区 (gateway) | ❌ 跳过 | 管理转发链路本身 |
+
+**相比 v1.4.0 的关键改进**：
 
 | 改进 | 说明 |
 |------|------|
+| Zone 过滤（v1.5.1） | 两层过滤：已知 gateway 组件名 + Recipe `ggZone` 字段检查，仅转发 edge 组件 |
 | IPC 单例模式 | 全局 `ipc_client` + `get_ipc()`，避免每次 MQTT 发布都新建连接导致内存泄漏 |
 | IPC 重连 | 发布失败时 `ipc_client = None`，下次自动重连 |
 | 全量盘点同步 | 每 60 秒 SSH 执行 `greengrass-cli component list`，解析组件列表并上报 |
 | `sudo -u ec2-user` | SSH/SCP 命令通过 `sudo -u ec2-user` 执行，因 Greengrass 以 root 运行组件 |
 | Staging 目录 | 先 copy 到 STAGE_DIR 再 SCP，避免传输中修改导致的竞态条件 |
 
-#### 4.4.3 TransferAgent Recipe（v1.1.0+ MQTT 权限）
+#### 4.4.3 TransferAgent Recipe（v1.5.1 MQTT 权限）
 
 从 v1.1.0 起添加了 MQTT 发布权限，用于状态回传和全量盘点上报：
 
@@ -675,8 +724,8 @@ while True:
 ---
 RecipeFormatVersion: '2020-01-25'
 ComponentName: com.example.Zone3TransferAgent
-ComponentVersion: '1.4.0'
-ComponentDescription: 'Auto-transfer agent with reverse status sync and full inventory'
+ComponentVersion: '1.5.1'
+ComponentDescription: 'Zone3 transfer agent - forwards edge components to Zone1, syncs status'
 ComponentPublisher: System
 ComponentConfiguration:
   DefaultConfiguration:
@@ -692,14 +741,14 @@ Manifests:
   - Platform:
       os: linux
     Lifecycle:
-      Run: python3 -u {artifacts:path}/zone3-transfer-agent-1.4.0.py
+      Run: python3 -u {artifacts:path}/zone3-transfer-agent-1.5.1.py
     Artifacts:
-      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone3TransferAgent/1.4.0/zone3-transfer-agent-1.4.0.py
+      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone3TransferAgent/1.5.1/zone3-transfer-agent-1.5.1.py
 ```
 
-#### 4.4.4 云端 StatusLambda（当前部署版本）
+#### 4.4.4 云端 StatusLambda（当前部署版本，含 fullInventory 支持）
 
-当前部署的 `lambda/gg-status/index.py` 处理部署事件状态：
+当前部署的 `lambda/gg-status/index.py` 处理两种消息类型：部署事件状态 + 全量盘点：
 
 ```python
 import json
@@ -711,13 +760,53 @@ iot = boto3.client("iot-data")
 
 def lambda_handler(event, context):
     thing_name = event.get("thingName", "Zone1Core")
-    statuses = event.get("statuses", [])
     report_time = event.get("reportTime")
+    is_full_inventory = event.get("fullInventory", False)
 
+    if is_full_inventory:
+        # 全量盘点: 替换整个 components 部分
+        inventory = event.get("components", {})
+        components = {}
+        for comp_name, info in inventory.items():
+            components[comp_name] = {
+                "version": info.get("version", ""),
+                "state": info.get("state", "UNKNOWN"),
+                "syncSource": "real_inner_zone_report",
+                "reportTime": report_time,
+            }
+
+        # 读取现有 Shadow，将已删除的组件设为 null（从 Shadow 中移除）
+        try:
+            existing = iot.get_thing_shadow(thingName=thing_name)
+            shadow = json.loads(existing["payload"].read())
+            old_components = shadow.get("state", {}).get("reported", {}).get("components", {})
+            for old_name in old_components:
+                if old_name not in components:
+                    components[old_name] = None
+        except Exception:
+            pass
+
+        payload = {
+            "state": {
+                "reported": {
+                    "components": components,
+                    "syncMethod": "full_inventory",
+                    "lastReportTime": report_time,
+                    "syncTime": datetime.utcnow().isoformat() + "Z"
+                }
+            }
+        }
+        iot.update_thing_shadow(
+            thingName=thing_name,
+            payload=json.dumps(payload)
+        )
+        return {"statusCode": 200, "mode": "full_inventory", "components": len(inventory)}
+
+    # 部署事件状态: 增量合并到现有 Shadow
+    statuses = event.get("statuses", [])
     if not statuses:
         return {"statusCode": 200, "message": "no statuses"}
 
-    # 先读取现有 Shadow
     try:
         existing = iot.get_thing_shadow(thingName=thing_name)
         shadow = json.loads(existing["payload"].read())
@@ -725,7 +814,6 @@ def lambda_handler(event, context):
     except Exception:
         components = {}
 
-    # 合并新状态
     for s in statuses:
         components[s["component"]] = {
             "version": s["version"],
@@ -735,7 +823,6 @@ def lambda_handler(event, context):
             "syncSource": "real_inner_zone_report"
         }
 
-    # 更新 Shadow
     payload = {
         "state": {
             "reported": {
@@ -746,16 +833,12 @@ def lambda_handler(event, context):
             }
         }
     }
-
     iot.update_thing_shadow(
         thingName=thing_name,
         payload=json.dumps(payload)
     )
-
-    return {"statusCode": 200, "updated": len(statuses)}
+    return {"statusCode": 200, "mode": "deploy_status", "updated": len(statuses)}
 ```
-
-> **待增强**：TransferAgent v1.4.0 已支持发送 `fullInventory` 消息（包含一区所有 `com.example.*` 组件的完整列表），但当前 StatusLambda 尚未处理此消息类型。需要新增 `fullInventory` 分支：读取 `event.components` 全量替换 Shadow 中的 `components`，并将已删除的组件设为 `null`（从 Shadow 中移除）。
 
 #### 4.4.5 IoT Rule
 
@@ -825,7 +908,7 @@ aws iot-data get-thing-shadow \
 | **准确性** | ⚠️ 推断（三区=一区） | ✅ 一区真实状态 |
 | **故障感知** | ❌ 一区失败不可见 | ✅ 能看到 FAILED + 错误原因 |
 | **延迟** | 5 分钟（EventBridge 周期） | 5~10s（TransferAgent 轮询间隔 5s） |
-| **改动范围** | 新增 1 个 Lambda + EventBridge | DeployAgent v1.5.0 + TransferAgent v1.4.0 + StatusLambda + IoT Rule |
+| **改动范围** | 新增 1 个 Lambda + EventBridge | DeployAgent v1.5.0 + TransferAgent v1.5.1 + StatusLambda + IoT Rule |
 | **新增代码量** | ~30 行 | ~300 行（含全量盘点、IPC 单例、批量部署） |
 | **新增 AWS 资源** | Lambda, EventBridge Rule | Lambda, IoT Rule |
 | **运维复杂度** | 低 | 中（多了 SSH 反向读取链路） |
@@ -904,14 +987,15 @@ aws iot-data get-thing-shadow \
 ### 方案二（在方案一基础上）
 
 - [x] 修改 DeployAgent v1.5.0：部署后写 status.json + chmod 666 + 批量部署
-- [x] 修改 TransferAgent v1.4.0：反向读取 + MQTT 发布 + sudo rm cleanup + IPC 单例 + 全量盘点同步
+- [x] 修改 TransferAgent v1.5.1：反向读取 + MQTT 发布 + sudo rm cleanup + IPC 单例 + 全量盘点同步 + Zone 过滤
 - [x] 更新 TransferAgent Recipe：添加 MQTT 发布权限
 - [x] 编写 StatusLambda 函数（`lambda/gg-status/index.py`）
 - [x] 创建 IoT Rule（`gg_inner_zone_deploy_status`）
 - [x] 端到端测试：Component1 v1.1.0 部署 → 传输 → 一区部署 → 状态回传 → Shadow 更新
 - [ ] 测试失败场景：一区部署失败时 Shadow 显示 FAILED
-- [x] 全量盘点同步：TransferAgent v1.4.0 每 60 秒 SSH 执行 greengrass-cli 获取完整组件列表
-- [ ] StatusLambda 增强：处理 fullInventory 消息类型（全量替换 + 已删除组件清理）
+- [x] 全量盘点同步：TransferAgent v1.5.1 每 60 秒 SSH 执行 greengrass-cli 获取完整组件列表
+- [x] StatusLambda 增强：处理 fullInventory 消息类型（全量替换 + 已删除组件清理）
+- [x] Zone 过滤：TransferAgent v1.5.1 仅转发 edge 组件，跳过 gateway-only 组件（TransferAgent、DataCollectorAgent、S3UploaderAgent）
 
 ### 部署注意事项
 
@@ -941,7 +1025,7 @@ aws iot-data get-thing-shadow \
 
 ### 方案二验证 ✅
 
-1. 部署 DeployAgent v1.5.0 到一区、TransferAgent v1.4.0 到三区
+1. 部署 DeployAgent v1.5.0 到一区、TransferAgent v1.5.1 到三区
 2. 部署 StatusLambda `gg-zone-status` + IoT Rule `gg_inner_zone_deploy_status`
 3. 手动在一区写入 status.json → TransferAgent SSH 读取 → MQTT 上报 → Shadow 更新
 4. Shadow 中 Component2 显示 syncSource: `real_inner_zone_report`

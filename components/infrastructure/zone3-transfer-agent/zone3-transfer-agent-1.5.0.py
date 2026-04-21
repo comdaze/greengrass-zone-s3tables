@@ -7,13 +7,14 @@ SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
 MARKER_DIR = '/tmp/transfer-markers'
 STAGE_DIR = '/tmp/transfer-stage'
 MQTT_TOPIC = 'greengrass/inner-zone/deploy-status'
-LOG = '[Zone3TransferAgent v1.5.0]'
+LOG = '[Zone3TransferAgent v1.5.1]'
 INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
 
-# Infrastructure components that should NEVER be transferred to Zone1
-# These run only on Zone3 (gateway) or manage themselves on Zone1
-INFRA_SKIP = {'TransferAgent', 'DeployAgent', 'DataCollectorAgent',
-              'ControlAgent', 'S3UploaderAgent'}
+# Gateway-only components that should NEVER be transferred to Zone1
+# DataCollectorAgent: gateway, SSH reads Zone1 data → MQTT publish
+# S3UploaderAgent: gateway, SSH reads Zone1 outbox → S3 upload
+# Zone3TransferAgent: Zone3 only, manages the transfer itself
+INFRA_SKIP = {'TransferAgent', 'DataCollectorAgent', 'S3UploaderAgent'}
 
 os.makedirs(MARKER_DIR, exist_ok=True)
 os.makedirs(STAGE_DIR, exist_ok=True)
