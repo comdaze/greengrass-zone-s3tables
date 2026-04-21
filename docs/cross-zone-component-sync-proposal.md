@@ -303,13 +303,16 @@ aws iot-data get-thing-shadow \
 │  │                                                        │     │
 │  │  ┌──────────────────────────────────────────────┐      │     │
 │  │  │  TransferAgent（已有）                        │      │     │
-│  │  │  + 新增: StatusSyncAgent 逻辑                 │      │     │
+│  │  │  + 状态同步 + 全量盘点                        │      │     │
 │  │  │                                              │      │     │
 │  │  │  ┌─────────────────────────────────────┐     │      │     │
 │  │  │  │ 正向: 检测新组件 → SCP到一区          │     │      │     │
 │  │  │  └─────────────────────────────────────┘     │      │     │
 │  │  │  ┌─────────────────────────────────────┐     │      │     │
-│  │  │  │ 反向: SSH读一区状态 → MQTT上报云端    │     │      │     │
+│  │  │  │ 反向: SSH读部署状态 → MQTT上报云端    │     │      │     │
+│  │  │  └─────────────────────────────────────┘     │      │     │
+│  │  │  ┌─────────────────────────────────────┐     │      │     │
+│  │  │  │ 盘点: greengrass-cli → 全量同步(60s) │     │      │     │
 │  │  │  └─────────────────────────────────────┘     │      │     │
 │  │  └──────────────────────────────────────────────┘      │     │
 │  └────────────────────────────────────────────────────────┘     │
@@ -317,7 +320,7 @@ aws iot-data get-thing-shadow \
                               │
                     SSH/SCP 双向通信
                     正向: 组件传输 (外→内)
-                    反向: 状态读取 (外←内)
+                    反向: 状态读取 + 全量盘点 (外←内)
                               │
 ┌──────────────────────────────────────────────────────────────────┐
 │                    一区（一区，离线）                              │
@@ -361,7 +364,7 @@ aws iot-data get-thing-shadow \
           │     "status": "SUCCESS",
           │     "timestamp": 1713260000}
           │
-          │ 等待下次轮询 (30s~60s)
+          │ 等待下次轮询 (5s)
           ↓
 [三区]  TransferAgent SSH 读取 status.json ← 新增
           │
@@ -374,179 +377,331 @@ aws iot-data get-thing-shadow \
           │
           ↓
 [云端]  运维查询 Shadow → 看到一区真实状态 ✅
+
+          --- 定期全量盘点（每60秒）---
+
+[三区]  TransferAgent SSH 执行 greengrass-cli component list
+          │
+[三区]  解析组件列表 → MQTT 发布 fullInventory 消息
+          │
+[云端]  StatusLambda 全量更新 Shadow（含已删除组件清理）
 ```
 
 ### 4.4 实现代码
 
-#### 4.4.1 一区 DeployAgent 改动
+#### 4.4.1 一区 DeployAgent（v1.5.0 完整实现）
 
-在现有 DeployAgent 的部署逻辑后新增状态写入（约 20 行代码）：
+实际部署的 DeployAgent v1.5.0 支持批量部署、Recipe 解析、状态写入：
 
 ```python
-"""
-DeployAgent 新增: 部署结果写入 status.json
-在现有 deploy_component() 函数末尾添加
-"""
-import json
-import os
-import time
+import time, os, subprocess, glob, re, shutil, json
 
-STATUS_DIR = "/tmp/deploy-status"
+INCOMING_DIR = '/tmp/incoming'
+ARTIFACT_STAGE = '/tmp/gg-artifacts'
+STATUS_DIR = '/tmp/deploy-status'
+LOG = '[Zone1DeployAgent v1.5.0]'
+CLI = '/greengrass/v2/bin/greengrass-cli'
 
+os.makedirs(STATUS_DIR, exist_ok=True)
+print(f'{LOG} Started - watching {INCOMING_DIR}', flush=True)
 
-def write_deploy_status(component_name, version, success, error=None):
-    """部署完成后写入状态文件"""
-    os.makedirs(STATUS_DIR, exist_ok=True)
-
+def write_status(component, version, success, error=None):
     status = {
-        "component": component_name,
+        "component": component,
         "version": version,
         "status": "SUCCESS" if success else "FAILED",
-        "error": str(error) if error else None,
+        "error": str(error)[:200] if error else None,  # 截断错误信息
         "deployTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "timestamp": time.time()
     }
-
-    filename = f"{STATUS_DIR}/{component_name}-{version}.json"
-    with open(filename, "w") as f:
+    path = f'{STATUS_DIR}/{component}-{version}.json'
+    with open(path, 'w') as f:
         json.dump(status, f)
-    os.chmod(filename, 0o666)  # 确保 TransferAgent 可通过 SSH 删除
-    print(f"[DeployAgent] 状态已写入: {filename}")
+    os.chmod(path, 0o666)  # 确保 TransferAgent 可通过 SSH 删除
+    print(f'{LOG} Status written: {path}', flush=True)
 
+def parse_recipe(recipe_path):
+    """从 recipe YAML 中读取 ComponentName, ComponentVersion, py 文件名"""
+    try:
+        with open(recipe_path) as f:
+            content = f.read()
+        name_m = re.search(r'ComponentName:\s*["\']?([^\s"\']+)', content)
+        ver_m = re.search(r'ComponentVersion:\s*["\']?([^\s"\']+)', content)
+        py_m = re.search(r'Run:.*?/([^\s/]+\.py)', content)
+        return (name_m.group(1) if name_m else None,
+                str(ver_m.group(1)) if ver_m else None,
+                py_m.group(1) if py_m else None)
+    except Exception:
+        return None, None, None
 
-# === 在现有部署逻辑中调用 ===
-# 原有代码:
-#   result = subprocess.run(["greengrass-cli", "deployment", "create", "--merge", ...])
-#
-# 新增:
-#   if result.returncode == 0:
-#       write_deploy_status(component_name, version, success=True)
-#   else:
-#       write_deploy_status(component_name, version, success=False, error=result.stderr)
+while True:
+    try:
+        # 收集所有待部署的 recipe
+        pending = []
+        for recipe_path in glob.glob(f'{INCOMING_DIR}/*-recipe-*.yaml'):
+            if os.path.exists(f'{recipe_path}.deployed'):
+                continue
+            comp_name, comp_ver, py_file = parse_recipe(recipe_path)
+            if not all([comp_name, comp_ver, py_file]):
+                continue
+            py_path = f'{INCOMING_DIR}/{py_file}'
+            if not os.path.exists(py_path):
+                continue
+            pending.append((recipe_path, comp_name, comp_ver, py_file, py_path))
+
+        if pending:
+            # 准备 artifact 目录
+            for recipe_path, comp_name, comp_ver, py_file, py_path in pending:
+                art_dir = f'{ARTIFACT_STAGE}/{comp_name}/{comp_ver}'
+                os.makedirs(art_dir, exist_ok=True)
+                shutil.copy2(py_path, art_dir)
+
+            # 批量部署：单条 --merge 命令包含所有组件
+            merge_args = []
+            for _, comp_name, comp_ver, _, _ in pending:
+                merge_args.extend(['--merge', f'{comp_name}={comp_ver}'])
+
+            names = ', '.join(f'{c[1]} v{c[2]}' for c in pending)
+            print(f'{LOG} Batch deploying: {names}', flush=True)
+
+            r = subprocess.run(
+                ['sudo', CLI, 'deployment', 'create'] + merge_args +
+                ['--recipeDir', INCOMING_DIR, '--artifactDir', ARTIFACT_STAGE],
+                capture_output=True, text=True, timeout=60
+            )
+
+            if r.returncode == 0:
+                print(f'{LOG} Batch SUCCESS: {names}', flush=True)
+                for recipe_path, comp_name, comp_ver, _, _ in pending:
+                    open(f'{recipe_path}.deployed', 'w').close()
+                    write_status(comp_name, comp_ver, success=True)
+            else:
+                print(f'{LOG} Batch FAILED: {r.stderr[:300]}', flush=True)
+                for _, comp_name, comp_ver, _, _ in pending:
+                    write_status(comp_name, comp_ver, success=False, error=r.stderr)
+
+        time.sleep(5)
+    except Exception as e:
+        print(f'{LOG} Error: {e}', flush=True)
+        time.sleep(5)
 ```
 
-#### 4.4.2 三区 TransferAgent 改动
+**相比初始设计的关键改进**：
 
-在现有 TransferAgent 的轮询循环中新增反向状态读取（约 40 行代码）：
+| 改进 | 说明 |
+|------|------|
+| 批量部署 | 单条 `greengrass-cli deployment create` 包含所有待部署组件，减少部署次数 |
+| Recipe 解析 | 从 YAML 中提取组件名/版本/py 文件名，无需硬编码 |
+| `.deployed` 标记 | 用 `recipe.yaml.deployed` 标记已部署，避免重复部署 |
+| 错误截断 | `str(error)[:200]` 防止 status.json 过大 |
+
+#### 4.4.2 三区 TransferAgent（v1.4.0 完整实现）
+
+实际部署的 TransferAgent v1.4.0 包含正向组件传输、反向状态同步、全量盘点三大功能，并修复了 IPC 连接内存泄漏问题：
 
 ```python
-"""
-TransferAgent 新增: 反向读取一区部署状态并 MQTT 上报
-在现有轮询循环中添加
-"""
-import json
-import subprocess
-import time
+import time, os, subprocess, glob, shutil, json, re
 
-INNER_ZONE_IP = "10.0.2.100"  # 一区 IP
-SSH_KEY = "/home/user/.ssh/outer_to_inner"
-SSH_USER = "ec2-user"
-MQTT_TOPIC = "greengrass/inner-zone/deploy-status"
+ARTIFACTS_DIR = '/greengrass/v2/packages/artifacts'
+ZONE1_IP = '10.0.2.40'
+SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
+MARKER_DIR = '/tmp/transfer-markers'
+STAGE_DIR = '/tmp/transfer-stage'
+MQTT_TOPIC = 'greengrass/inner-zone/deploy-status'
+LOG = '[Zone3TransferAgent v1.4.0]'
+INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
 
+os.makedirs(MARKER_DIR, exist_ok=True)
+os.makedirs(STAGE_DIR, exist_ok=True)
 
-def read_inner_zone_status():
-    """SSH 到一区读取部署状态文件"""
-    cmd = [
-        "ssh", "-i", SSH_KEY,
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "ConnectTimeout=5",
-        f"{SSH_USER}@{INNER_ZONE_IP}",
-        "cat /tmp/deploy-status/*.json 2>/dev/null"
-    ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-    if result.returncode != 0 or not result.stdout.strip():
-        return []
+# --- IPC 单例模式（修复内存泄漏）---
+ipc_client = None
 
-    # 每行一个 JSON（多个文件 cat 在一起）
-    statuses = []
-    for line in result.stdout.strip().split("}{"):
-        # 修复被 cat 拼接的 JSON
+def get_ipc():
+    global ipc_client
+    if ipc_client is None:
+        try:
+            from awsiot.greengrasscoreipc import connect
+            ipc_client = connect()
+        except Exception as e:
+            print(f'{LOG} IPC connect failed: {e}', flush=True)
+    return ipc_client
+
+def mqtt_publish(payload_dict):
+    try:
+        from awsiot.greengrasscoreipc.model import PublishToIoTCoreRequest, QOS
+        client = get_ipc()
+        if not client:
+            return False
+        req = PublishToIoTCoreRequest(
+            topic_name=MQTT_TOPIC,
+            qos=QOS.AT_LEAST_ONCE,
+            payload=json.dumps(payload_dict).encode()
+        )
+        client.new_publish_to_iot_core().activate(req).result(timeout=5)
+        return True
+    except Exception as e:
+        print(f'{LOG} MQTT publish failed: {e}', flush=True)
+        global ipc_client
+        ipc_client = None  # 失败时重置，下次重连
+        return False
+
+# --- SSH helpers ---
+def ssh_exec(cmd_str, timeout=15):
+    cmd = ['sudo', '-u', 'ec2-user', 'ssh', '-i', SSH_KEY,
+           '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=5',
+           f'ec2-user@{ZONE1_IP}', cmd_str]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+def transfer(src, dst_name):
+    staged = f'{STAGE_DIR}/{dst_name}'
+    shutil.copy2(src, staged)
+    os.chmod(staged, 0o644)
+    cmd = ['sudo', '-u', 'ec2-user', 'scp', '-i', SSH_KEY, '-o', 'StrictHostKeyChecking=no',
+           staged, f'ec2-user@{ZONE1_IP}:/tmp/incoming/{dst_name}']
+    r = subprocess.run(cmd, capture_output=True)
+    os.remove(staged)
+    return r.returncode == 0
+
+def transfer_text(content, dst_name):
+    staged = f'{STAGE_DIR}/{dst_name}'
+    with open(staged, 'w') as f:
+        f.write(content)
+    os.chmod(staged, 0o644)
+    cmd = ['sudo', '-u', 'ec2-user', 'scp', '-i', SSH_KEY, '-o', 'StrictHostKeyChecking=no',
+           staged, f'ec2-user@{ZONE1_IP}:/tmp/incoming/{dst_name}']
+    r = subprocess.run(cmd, capture_output=True)
+    os.remove(staged)
+    return r.returncode == 0
+
+# --- 全量盘点：SSH 到一区执行 greengrass-cli component list ---
+def get_zone1_inventory():
+    raw = ssh_exec('sudo /greengrass/v2/bin/greengrass-cli component list 2>/dev/null', timeout=20)
+    if not raw:
+        return None
+    components = {}
+    current_name = current_version = current_state = None
+    for line in raw.split('\n'):
         line = line.strip()
-        if not line.startswith("{"):
-            line = "{" + line
-        if not line.endswith("}"):
-            line = line + "}"
+        m_name = re.match(r'Component Name:\s*(.+)', line)
+        m_ver = re.match(r'Version:\s*(.+)', line)
+        m_state = re.match(r'State:\s*(.+)', line)
+        if m_name:
+            if current_name and current_name.startswith('com.example.'):
+                components[current_name] = {'version': current_version or '', 'state': current_state or 'UNKNOWN'}
+            current_name = m_name.group(1).strip()
+            current_version = current_state = None
+        elif m_ver:
+            current_version = m_ver.group(1).strip()
+        elif m_state:
+            current_state = m_state.group(1).strip()
+    if current_name and current_name.startswith('com.example.'):
+        components[current_name] = {'version': current_version or '', 'state': current_state or 'UNKNOWN'}
+    return components if components else None
+
+def sync_full_inventory():
+    inventory = get_zone1_inventory()
+    if not inventory:
+        return
+    payload = {
+        "thingName": "Zone1Core",
+        "fullInventory": True,
+        "components": inventory,
+        "reportTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    }
+    if mqtt_publish(payload):
+        print(f'{LOG} Full inventory synced: {list(inventory.keys())}', flush=True)
+
+# --- 部署事件状态同步 ---
+def sync_deploy_status():
+    raw = ssh_exec('cat /tmp/deploy-status/*.json 2>/dev/null')
+    if not raw:
+        return
+    statuses = []
+    for line in raw.replace('}{', '}\n{').split('\n'):
+        line = line.strip()
+        if not line:
+            continue
         try:
             statuses.append(json.loads(line))
         except json.JSONDecodeError:
             continue
-    return statuses
-
-
-def cleanup_inner_zone_status():
-    """清理已读取的状态文件"""
-    cmd = [
-        "ssh", "-i", SSH_KEY,
-        "-o", "StrictHostKeyChecking=no",
-        f"{SSH_USER}@{INNER_ZONE_IP}",
-        "sudo rm -f /tmp/deploy-status/*.json"
-    ]
-    subprocess.run(cmd, capture_output=True, timeout=10)
-
-
-def publish_status_to_cloud(statuses):
-    """通过 Greengrass IPC 发布 MQTT 消息到云端"""
-    # 使用 Greengrass IPC SDK
-    from awsiot.greengrasscoreipc import connect
-    from awsiot.greengrasscoreipc.model import (
-        PublishToIoTCoreRequest, QOS
-    )
-
-    ipc = connect()
-    payload = json.dumps({
-        "thingName": "Zone1Core",
-        "statuses": statuses,
-        "reportTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    })
-
-    request = PublishToIoTCoreRequest(
-        topic_name=MQTT_TOPIC,
-        qos=QOS.AT_LEAST_ONCE,
-        payload=payload.encode()
-    )
-    ipc.new_publish_to_iot_core().activate(request).result(timeout=5)
-    print(f"[TransferAgent] 已上报 {len(statuses)} 条一区状态")
-
-
-# === 在现有轮询循环中添加 ===
-# while True:
-#     transfer_new_components()   # 已有: 正向传输
-#     sync_inner_zone_status()    # 新增: 反向状态同步
-#     time.sleep(30)
-
-def sync_inner_zone_status():
-    """反向同步一区部署状态"""
-    statuses = read_inner_zone_status()
     if statuses:
-        publish_status_to_cloud(statuses)
-        cleanup_inner_zone_status()
+        payload = {
+            "thingName": "Zone1Core",
+            "statuses": statuses,
+            "reportTime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        }
+        if mqtt_publish(payload):
+            ssh_exec('sudo rm -f /tmp/deploy-status/*.json')
+
+# --- 主循环 ---
+loop_count = 0
+while True:
+    try:
+        # 正向: 传输新组件到一区（省略，见完整代码）
+        # ...
+
+        # 反向: 同步部署事件状态
+        sync_deploy_status()
+
+        # 反向: 定期全量盘点同步（每60秒一次）
+        loop_count += 1
+        if loop_count % INVENTORY_INTERVAL == 0:
+            sync_full_inventory()
+
+        time.sleep(5)
+    except Exception as e:
+        print(f'{LOG} Error: {e}', flush=True)
+        time.sleep(5)
 ```
 
-#### 4.4.3 TransferAgent Recipe 改动
+**相比初始设计的关键改进**：
 
-需要添加 MQTT 发布权限：
+| 改进 | 说明 |
+|------|------|
+| IPC 单例模式 | 全局 `ipc_client` + `get_ipc()`，避免每次 MQTT 发布都新建连接导致内存泄漏 |
+| IPC 重连 | 发布失败时 `ipc_client = None`，下次自动重连 |
+| 全量盘点同步 | 每 60 秒 SSH 执行 `greengrass-cli component list`，解析组件列表并上报 |
+| `sudo -u ec2-user` | SSH/SCP 命令通过 `sudo -u ec2-user` 执行，因 Greengrass 以 root 运行组件 |
+| Staging 目录 | 先 copy 到 STAGE_DIR 再 SCP，避免传输中修改导致的竞态条件 |
+
+#### 4.4.3 TransferAgent Recipe（v1.1.0+ MQTT 权限）
+
+从 v1.1.0 起添加了 MQTT 发布权限，用于状态回传和全量盘点上报：
 
 ```yaml
-# 在现有 recipe 中添加 accessControl
+---
+RecipeFormatVersion: '2020-01-25'
+ComponentName: com.example.Zone3TransferAgent
+ComponentVersion: '1.4.0'
+ComponentDescription: 'Auto-transfer agent with reverse status sync and full inventory'
+ComponentPublisher: System
 ComponentConfiguration:
   DefaultConfiguration:
     accessControl:
       aws.greengrass.ipc.mqttproxy:
-        com.example.TransferAgent:mqttproxy:1:
-          policyDescription: "允许发布一区状态到云端"
+        com.example.Zone3TransferAgent:mqttproxy:1:
+          policyDescription: Allow publishing deploy status to cloud
           operations:
-            - "aws.greengrass#PublishToIoTCore"
+            - aws.greengrass#PublishToIoTCore
           resources:
-            - "greengrass/inner-zone/deploy-status"
+            - greengrass/inner-zone/deploy-status
+Manifests:
+  - Platform:
+      os: linux
+    Lifecycle:
+      Run: python3 -u {artifacts:path}/zone3-transfer-agent-1.4.0.py
+    Artifacts:
+      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone3TransferAgent/1.4.0/zone3-transfer-agent-1.4.0.py
 ```
 
-#### 4.4.4 云端 StatusLambda
+#### 4.4.4 云端 StatusLambda（当前部署版本）
+
+当前部署的 `lambda/gg-status/index.py` 处理部署事件状态：
 
 ```python
-"""
-StatusLambda: 接收一区真实部署状态，更新 Thing Shadow
-由 IoT Rule 触发
-"""
 import json
 import boto3
 from datetime import datetime
@@ -567,7 +722,7 @@ def lambda_handler(event, context):
         existing = iot.get_thing_shadow(thingName=thing_name)
         shadow = json.loads(existing["payload"].read())
         components = shadow.get("state", {}).get("reported", {}).get("components", {})
-    except iot.exceptions.ResourceNotFoundException:
+    except Exception:
         components = {}
 
     # 合并新状态
@@ -597,11 +752,10 @@ def lambda_handler(event, context):
         payload=json.dumps(payload)
     )
 
-    return {
-        "statusCode": 200,
-        "updated_components": len(statuses)
-    }
+    return {"statusCode": 200, "updated": len(statuses)}
 ```
+
+> **待增强**：TransferAgent v1.4.0 已支持发送 `fullInventory` 消息（包含一区所有 `com.example.*` 组件的完整列表），但当前 StatusLambda 尚未处理此消息类型。需要新增 `fullInventory` 分支：读取 `event.components` 全量替换 Shadow 中的 `components`，并将已删除的组件设为 `null`（从 Shadow 中移除）。
 
 #### 4.4.5 IoT Rule
 
@@ -670,9 +824,9 @@ aws iot-data get-thing-shadow \
 |------|-------------------|-------------------|
 | **准确性** | ⚠️ 推断（三区=一区） | ✅ 一区真实状态 |
 | **故障感知** | ❌ 一区失败不可见 | ✅ 能看到 FAILED + 错误原因 |
-| **延迟** | 5 分钟（EventBridge 周期） | 30s~60s（TransferAgent 轮询） |
-| **改动范围** | 新增 1 个 Lambda + EventBridge | 改 DeployAgent + TransferAgent + 新增 Lambda + IoT Rule |
-| **新增代码量** | ~30 行 | ~100 行 |
+| **延迟** | 5 分钟（EventBridge 周期） | 5~10s（TransferAgent 轮询间隔 5s） |
+| **改动范围** | 新增 1 个 Lambda + EventBridge | DeployAgent v1.5.0 + TransferAgent v1.4.0 + StatusLambda + IoT Rule |
+| **新增代码量** | ~30 行 | ~300 行（含全量盘点、IPC 单例、批量部署） |
 | **新增 AWS 资源** | Lambda, EventBridge Rule | Lambda, IoT Rule |
 | **运维复杂度** | 低 | 中（多了 SSH 反向读取链路） |
 | **月度成本** | ~¥0（Lambda 免费额度内） | ~¥0（Lambda + IoT Rule 免费额度内） |
@@ -749,13 +903,15 @@ aws iot-data get-thing-shadow \
 
 ### 方案二（在方案一基础上）
 
-- [x] 修改 DeployAgent v1.2.0：部署后写 status.json + chmod 666
-- [x] 修改 TransferAgent v1.1.0：反向读取 + MQTT 发布 + sudo rm cleanup
+- [x] 修改 DeployAgent v1.5.0：部署后写 status.json + chmod 666 + 批量部署
+- [x] 修改 TransferAgent v1.4.0：反向读取 + MQTT 发布 + sudo rm cleanup + IPC 单例 + 全量盘点同步
 - [x] 更新 TransferAgent Recipe：添加 MQTT 发布权限
 - [x] 编写 StatusLambda 函数（`lambda/gg-status/index.py`）
 - [x] 创建 IoT Rule（`gg_inner_zone_deploy_status`）
 - [x] 端到端测试：Component1 v1.1.0 部署 → 传输 → 一区部署 → 状态回传 → Shadow 更新
 - [ ] 测试失败场景：一区部署失败时 Shadow 显示 FAILED
+- [x] 全量盘点同步：TransferAgent v1.4.0 每 60 秒 SSH 执行 greengrass-cli 获取完整组件列表
+- [ ] StatusLambda 增强：处理 fullInventory 消息类型（全量替换 + 已删除组件清理）
 
 ### 部署注意事项
 
@@ -785,7 +941,7 @@ aws iot-data get-thing-shadow \
 
 ### 方案二验证 ✅
 
-1. 部署 DeployAgent v1.2.0 到一区、TransferAgent v1.1.0 到三区
+1. 部署 DeployAgent v1.5.0 到一区、TransferAgent v1.4.0 到三区
 2. 部署 StatusLambda `gg-zone-status` + IoT Rule `gg_inner_zone_deploy_status`
 3. 手动在一区写入 status.json → TransferAgent SSH 读取 → MQTT 上报 → Shadow 更新
 4. Shadow 中 Component2 显示 syncSource: `real_inner_zone_report`
