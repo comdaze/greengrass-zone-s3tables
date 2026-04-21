@@ -129,7 +129,7 @@ Zone1 WindpowerSimulator → /tmp/data-outbox/batch-{ts}.jsonl
     ──SSH cat──→ Zone3 S3UploaderAgent
     → 按 device_type + date 分组
     → 本地 pyarrow 转 Parquet，暂存 /tmp/s3-stage/
-    ──aws s3 cp──→ s3://windpower-raw-data-456370280007/raw/
+    ──aws s3 cp──→ s3://windpower-raw-data-<ACCOUNT_ID>/raw/
                    device_type=wind_turbine/year=2026/month=04/day=21/batch-{ts}.parquet
                    device_type=energy_storage/year=2026/month=04/day=21/batch-{ts}.parquet
                    device_type=grid_meter/year=2026/month=04/day=21/batch-{ts}.parquet
@@ -145,18 +145,18 @@ Zone1 WindpowerSimulator → /tmp/data-outbox/batch-{ts}.jsonl
 ### 3.1 创建存储桶
 
 ```bash
-aws s3 mb s3://windpower-raw-data-456370280007 --region cn-north-1
+aws s3 mb s3://windpower-raw-data-<ACCOUNT_ID> --region cn-north-1
 
 # 启用 EventBridge 通知（供将来扩展用）
 aws s3api put-bucket-notification-configuration \
-  --bucket windpower-raw-data-456370280007 \
+  --bucket windpower-raw-data-<ACCOUNT_ID> \
   --notification-configuration '{"EventBridgeConfiguration": {}}'
 ```
 
 ### 3.2 Hive-style 分区结构
 
 ```
-s3://windpower-raw-data-456370280007/
+s3://windpower-raw-data-<ACCOUNT_ID>/
 └── raw/
     ├── device_type=wind_turbine/
     │   ├── year=2026/
@@ -198,7 +198,7 @@ s3://windpower-raw-data-456370280007/
 ```bash
 # 原始 Parquet 保留 30 天后自动删除（Glue 已写入 Iceberg，原始数据可清理）
 aws s3api put-bucket-lifecycle-configuration \
-  --bucket windpower-raw-data-456370280007 \
+  --bucket windpower-raw-data-<ACCOUNT_ID> \
   --lifecycle-configuration '{
     "Rules": [{
       "ID": "expire-raw-data-30d",
@@ -251,8 +251,8 @@ import pyarrow.parquet as pq
 
 # ─── 配置 ───
 GG_ZONE = os.environ.get("GG_ZONE", "")
-ZONE1_IP = os.environ.get("ZONE1_IP", "10.0.2.40")
-S3_BUCKET = os.environ.get("S3_BUCKET", "windpower-raw-data-456370280007")
+ZONE1_IP = os.environ.get("ZONE1_IP", "<ZONE1_PRIVATE_IP>")
+S3_BUCKET = os.environ.get("S3_BUCKET", "windpower-raw-data-<ACCOUNT_ID>")
 SSH_KEY = "/home/ec2-user/.ssh/zone3_to_zone1"
 SSH_USER = "ec2-user"
 OUTBOX_DIR = "/tmp/data-outbox"
@@ -458,8 +458,8 @@ ComponentPublisher: System
 ComponentConfiguration:
   DefaultConfiguration:
     ggZone: "gateway"
-    zone1Ip: "10.0.2.40"
-    s3Bucket: "windpower-raw-data-456370280007"
+    zone1Ip: "<ZONE1_PRIVATE_IP>"
+    s3Bucket: "windpower-raw-data-<ACCOUNT_ID>"
 Manifests:
   - Platform:
       os: linux
@@ -493,7 +493,7 @@ Manifests:
 """
 Glue Batch ETL: S3 Parquet (Hive 分区) → S3 Tables (Iceberg)
 触发方式: S3 Event → SQS (5min batch window) → Lambda → Glue Job
-输入: s3://windpower-raw-data-456370280007/raw/ (Parquet, 全 STRING 列)
+输入: s3://windpower-raw-data-<ACCOUNT_ID>/raw/ (Parquet, 全 STRING 列)
 输出: S3 Tables windpower-batch-data / telemetry / {turbine|ess|grid}_telemetry
 
 关键配置:
@@ -613,7 +613,7 @@ aws s3 cp glue/batch-etl/etl_parquet_to_iceberg.py \
 ```bash
 aws glue create-job --region cn-north-1 \
   --name batch-etl-jsonl-to-iceberg \
-  --role arn:aws-cn:iam::456370280007:role/role_glue_batch_etl \
+  --role arn:aws-cn:iam::<ACCOUNT_ID>:role/role_glue_batch_etl \
   --command '{
     "Name": "glueetl",
     "ScriptLocation": "s3://iec104-greengrass-components-1769048317/glue-scripts/etl_jsonl_to_iceberg.py",
@@ -623,12 +623,12 @@ aws glue create-job --region cn-north-1 \
   --number-of-workers 2 \
   --worker-type "G.1X" \
   --default-arguments '{
-    "--S3_RAW_PATH": "s3://windpower-raw-data-456370280007/raw/",
+    "--S3_RAW_PATH": "s3://windpower-raw-data-<ACCOUNT_ID>/raw/",
     "--ICEBERG_DATABASE": "telemetry",
     "--job-bookmark-option": "job-bookmark-enable",
     "--enable-metrics": "true",
     "--TempDir": "s3://iec104-greengrass-components-1769048317/glue-temp/",
-    "--conf": "spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions --conf spark.sql.catalog.s3tables=org.apache.iceberg.spark.SparkCatalog --conf spark.sql.catalog.s3tables.type=rest --conf spark.sql.catalog.s3tables.uri=https://s3tables.cn-north-1.amazonaws.com.cn/iceberg --conf spark.sql.catalog.s3tables.warehouse=arn:aws-cn:s3tables:cn-north-1:456370280007:bucket/windpower-batch-data --conf spark.sql.catalog.s3tables.rest.sigv4-enabled=true --conf spark.sql.catalog.s3tables.rest.signing-name=s3tables --conf spark.sql.catalog.s3tables.rest.signing-region=cn-north-1 --conf spark.sql.catalog.s3tables.io-impl=org.apache.iceberg.aws.s3.S3FileIO --conf spark.sql.catalog.s3tables.rest-metrics-reporting-enabled=false --conf spark.sql.defaultCatalog=s3tables"
+    "--conf": "spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions --conf spark.sql.catalog.s3tables=org.apache.iceberg.spark.SparkCatalog --conf spark.sql.catalog.s3tables.type=rest --conf spark.sql.catalog.s3tables.uri=https://s3tables.cn-north-1.amazonaws.com.cn/iceberg --conf spark.sql.catalog.s3tables.warehouse=arn:aws-cn:s3tables:cn-north-1:<ACCOUNT_ID>:bucket/windpower-batch-data --conf spark.sql.catalog.s3tables.rest.sigv4-enabled=true --conf spark.sql.catalog.s3tables.rest.signing-name=s3tables --conf spark.sql.catalog.s3tables.rest.signing-region=cn-north-1 --conf spark.sql.catalog.s3tables.io-impl=org.apache.iceberg.aws.s3.S3FileIO --conf spark.sql.catalog.s3tables.rest-metrics-reporting-enabled=false --conf spark.sql.defaultCatalog=s3tables"
   }'
 ```
 
@@ -668,8 +668,8 @@ aws iam put-role-policy \
       "Effect": "Allow",
       "Action": ["s3:PutObject", "s3:GetBucketLocation"],
       "Resource": [
-        "arn:aws-cn:s3:::windpower-raw-data-456370280007",
-        "arn:aws-cn:s3:::windpower-raw-data-456370280007/*"
+        "arn:aws-cn:s3:::windpower-raw-data-<ACCOUNT_ID>",
+        "arn:aws-cn:s3:::windpower-raw-data-<ACCOUNT_ID>/*"
       ]
     }]
   }'
@@ -700,8 +700,8 @@ aws iam put-role-policy \
         "Effect": "Allow",
         "Action": ["s3:GetObject", "s3:ListBucket"],
         "Resource": [
-          "arn:aws-cn:s3:::windpower-raw-data-456370280007",
-          "arn:aws-cn:s3:::windpower-raw-data-456370280007/*"
+          "arn:aws-cn:s3:::windpower-raw-data-<ACCOUNT_ID>",
+          "arn:aws-cn:s3:::windpower-raw-data-<ACCOUNT_ID>/*"
         ]
       },
       {
@@ -734,11 +734,11 @@ aws iam put-role-policy \
         "Effect": "Allow",
         "Action": ["glue:*"],
         "Resource": [
-          "arn:aws-cn:glue:cn-north-1:456370280007:catalog",
-          "arn:aws-cn:glue:cn-north-1:456370280007:catalog/s3tablescatalog/*",
-          "arn:aws-cn:glue:cn-north-1:456370280007:catalog/s3tablescatalog",
-          "arn:aws-cn:glue:cn-north-1:456370280007:database/*",
-          "arn:aws-cn:glue:cn-north-1:456370280007:table/*/*"
+          "arn:aws-cn:glue:cn-north-1:<ACCOUNT_ID>:catalog",
+          "arn:aws-cn:glue:cn-north-1:<ACCOUNT_ID>:catalog/s3tablescatalog/*",
+          "arn:aws-cn:glue:cn-north-1:<ACCOUNT_ID>:catalog/s3tablescatalog",
+          "arn:aws-cn:glue:cn-north-1:<ACCOUNT_ID>:database/*",
+          "arn:aws-cn:glue:cn-north-1:<ACCOUNT_ID>:table/*/*"
         ]
       },
       {
@@ -751,7 +751,7 @@ aws iam put-role-policy \
         "Sid": "CloudWatchLogs",
         "Effect": "Allow",
         "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
-        "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"
+        "Resource": "arn:aws-cn:logs:cn-north-1:<ACCOUNT_ID>:*"
       }
     ]
   }'
@@ -762,11 +762,11 @@ aws iam put-role-policy \
 ```bash
 # 授权数据库
 aws lakeformation grant-permissions --region cn-north-1 \
-  --principal DataLakePrincipalIdentifier=arn:aws-cn:iam::456370280007:role/role_glue_batch_etl \
+  --principal DataLakePrincipalIdentifier=arn:aws-cn:iam::<ACCOUNT_ID>:role/role_glue_batch_etl \
   --permissions ALL \
   --resource '{
     "Database": {
-      "CatalogId": "456370280007:s3tablescatalog/windpower-batch-data",
+      "CatalogId": "<ACCOUNT_ID>:s3tablescatalog/windpower-batch-data",
       "Name": "telemetry"
     }
   }'
@@ -774,11 +774,11 @@ aws lakeformation grant-permissions --region cn-north-1 \
 # 授权各表
 for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
   aws lakeformation grant-permissions --region cn-north-1 \
-    --principal DataLakePrincipalIdentifier=arn:aws-cn:iam::456370280007:role/role_glue_batch_etl \
+    --principal DataLakePrincipalIdentifier=arn:aws-cn:iam::<ACCOUNT_ID>:role/role_glue_batch_etl \
     --permissions ALL \
     --resource "{
       \"Table\": {
-        \"CatalogId\": \"456370280007:s3tablescatalog/windpower-batch-data\",
+        \"CatalogId\": \"<ACCOUNT_ID>:s3tablescatalog/windpower-batch-data\",
         \"DatabaseName\": \"telemetry\",
         \"Name\": \"${TABLE}\"
       }
@@ -827,13 +827,13 @@ aws sqs create-queue --region cn-north-1 \
     "VisibilityTimeout": "60",
     "MessageRetentionPeriod": "3600"
   }'
-# 返回: https://sqs.cn-north-1.amazonaws.com.cn/456370280007/s3-raw-to-glue-trigger
+# 返回: https://sqs.cn-north-1.amazonaws.com.cn/<ACCOUNT_ID>/s3-raw-to-glue-trigger
 
 # 设置 SQS 策略：允许 S3 发送消息
 aws sqs set-queue-attributes --region cn-north-1 \
-  --queue-url https://sqs.cn-north-1.amazonaws.com.cn/456370280007/s3-raw-to-glue-trigger \
+  --queue-url https://sqs.cn-north-1.amazonaws.com.cn/<ACCOUNT_ID>/s3-raw-to-glue-trigger \
   --attributes '{
-    "Policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"s3.amazonaws.com\"},\"Action\":\"sqs:SendMessage\",\"Resource\":\"arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger\",\"Condition\":{\"ArnLike\":{\"aws:SourceArn\":\"arn:aws-cn:s3:::windpower-raw-data-456370280007\"}}}]}"
+    "Policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"s3.amazonaws.com\"},\"Action\":\"sqs:SendMessage\",\"Resource\":\"arn:aws-cn:sqs:cn-north-1:<ACCOUNT_ID>:s3-raw-to-glue-trigger\",\"Condition\":{\"ArnLike\":{\"aws:SourceArn\":\"arn:aws-cn:s3:::windpower-raw-data-<ACCOUNT_ID>\"}}}]}"
   }'
 ```
 
@@ -841,11 +841,11 @@ aws sqs set-queue-attributes --region cn-north-1 \
 
 ```bash
 aws s3api put-bucket-notification-configuration \
-  --bucket windpower-raw-data-456370280007 --region cn-north-1 \
+  --bucket windpower-raw-data-<ACCOUNT_ID> --region cn-north-1 \
   --notification-configuration '{
     "QueueConfigurations": [{
       "Id": "raw-parquet-to-sqs",
-      "QueueArn": "arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger",
+      "QueueArn": "arn:aws-cn:sqs:cn-north-1:<ACCOUNT_ID>:s3-raw-to-glue-trigger",
       "Events": ["s3:ObjectCreated:*"],
       "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": "raw/"}]}}
     }],
@@ -877,17 +877,17 @@ aws iam put-role-policy --region cn-north-1 \
       {
         "Effect": "Allow",
         "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
-        "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"
+        "Resource": "arn:aws-cn:logs:cn-north-1:<ACCOUNT_ID>:*"
       },
       {
         "Effect": "Allow",
         "Action": ["glue:StartJobRun", "glue:GetJobRuns"],
-        "Resource": "arn:aws-cn:glue:cn-north-1:456370280007:job/batch-etl-jsonl-to-iceberg"
+        "Resource": "arn:aws-cn:glue:cn-north-1:<ACCOUNT_ID>:job/batch-etl-jsonl-to-iceberg"
       },
       {
         "Effect": "Allow",
         "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
-        "Resource": "arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger"
+        "Resource": "arn:aws-cn:sqs:cn-north-1:<ACCOUNT_ID>:s3-raw-to-glue-trigger"
       }
     ]
   }'
@@ -956,7 +956,7 @@ aws lambda create-function --region cn-north-1 \
   --function-name glue-batch-etl-trigger \
   --runtime python3.12 \
   --handler index.lambda_handler \
-  --role arn:aws-cn:iam::456370280007:role/role_lambda_glue_trigger \
+  --role arn:aws-cn:iam::<ACCOUNT_ID>:role/role_lambda_glue_trigger \
   --zip-file fileb:///tmp/glue-batch-trigger.zip \
   --timeout 30 --memory-size 128 \
   --environment 'Variables={GLUE_JOB_NAME=batch-etl-jsonl-to-iceberg,COOLDOWN_SECONDS=300}'
@@ -964,7 +964,7 @@ aws lambda create-function --region cn-north-1 \
 # 创建 SQS → Lambda 事件源映射（关键：5 分钟攒批窗口）
 aws lambda create-event-source-mapping --region cn-north-1 \
   --function-name glue-batch-etl-trigger \
-  --event-source-arn arn:aws-cn:sqs:cn-north-1:456370280007:s3-raw-to-glue-trigger \
+  --event-source-arn arn:aws-cn:sqs:cn-north-1:<ACCOUNT_ID>:s3-raw-to-glue-trigger \
   --batch-size 10 \
   --maximum-batching-window-in-seconds 300
 ```
@@ -1009,13 +1009,13 @@ aws lambda update-function-configuration --region cn-north-1 \
 
 ```bash
 # 检查数据是否已上传到 S3
-aws s3 ls s3://windpower-raw-data-456370280007/raw/ --recursive --region cn-north-1 | head -20
+aws s3 ls s3://windpower-raw-data-<ACCOUNT_ID>/raw/ --recursive --region cn-north-1 | head -20
 
 # 查看某天的数据
-aws s3 ls s3://windpower-raw-data-456370280007/raw/device_type=wind_turbine/year=2026/month=04/day=21/
+aws s3 ls s3://windpower-raw-data-<ACCOUNT_ID>/raw/device_type=wind_turbine/year=2026/month=04/day=21/
 
 # 下载一个文件检查内容
-aws s3 cp s3://windpower-raw-data-456370280007/raw/device_type=wind_turbine/year=2026/month=04/day=21/batch-20260421153045-WT.parquet /tmp/check.parquet
+aws s3 cp s3://windpower-raw-data-<ACCOUNT_ID>/raw/device_type=wind_turbine/year=2026/month=04/day=21/batch-20260421153045-WT.parquet /tmp/check.parquet
 python3 -c "import pyarrow.parquet as pq; t=pq.read_table('/tmp/check.parquet'); print(t.to_pandas().head())"
 ```
 

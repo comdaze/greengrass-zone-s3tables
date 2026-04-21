@@ -9,12 +9,12 @@
     {
       "Effect": "Allow",
       "Action": ["iot:UpdateThingShadow", "iot:GetThingShadow"],
-      "Resource": "arn:aws-cn:iot:cn-north-1:456370280007:thing/Zone1Core"
+      "Resource": "arn:aws-cn:iot:cn-north-1:<ACCOUNT_ID>:thing/Zone1Core"
     },
     {
       "Effect": "Allow",
       "Action": ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"],
-      "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"
+      "Resource": "arn:aws-cn:logs:cn-north-1:<ACCOUNT_ID>:*"
     }
   ]
 }

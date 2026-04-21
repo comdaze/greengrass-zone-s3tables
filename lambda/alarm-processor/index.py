@@ -8,7 +8,7 @@ import boto3
 from datetime import datetime
 
 sns = boto3.client("sns")
-ALARM_TOPIC_ARN = "arn:aws-cn:sns:cn-north-1:456370280007:windpower-alarms"
+ALARM_TOPIC_ARN = "arn:aws-cn:sns:cn-north-1:<ACCOUNT_ID>:windpower-alarms"
 
 ALARM_RULES = {
     "bearing_temperature":  {"threshold": 80,  "level": "P1", "msg": "轴承温度过高"},

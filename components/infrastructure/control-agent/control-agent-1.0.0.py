@@ -9,7 +9,7 @@ import subprocess
 import time
 import traceback
 
-ZONE1_IP = os.environ.get("ZONE1_IP", "10.0.2.40")
+ZONE1_IP = os.environ.get("ZONE1_IP", "<ZONE1_PRIVATE_IP>")
 SSH_KEY = "/home/ec2-user/.ssh/zone3_to_zone1"
 SSH_USER = "ec2-user"
 CONTROL_DIR = "/tmp/control-inbox"

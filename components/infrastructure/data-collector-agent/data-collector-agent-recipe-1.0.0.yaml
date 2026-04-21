@@ -5,7 +5,7 @@ ComponentDescription: '三区数据上行 - SSH读取一区数据 → MQTT发布
 ComponentPublisher: System
 ComponentConfiguration:
   DefaultConfiguration:
-    zone1Ip: "10.0.2.40"
+    zone1Ip: "<ZONE1_PRIVATE_IP>"
     accessControl:
       aws.greengrass.ipc.mqttproxy:
         com.example.DataCollectorAgent:mqttproxy:1:

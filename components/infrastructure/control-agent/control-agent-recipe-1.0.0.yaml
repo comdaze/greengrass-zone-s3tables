@@ -5,7 +5,7 @@ ComponentDescription: '三区控制下发 - 订阅IoT Core控制指令 → SSH�
 ComponentPublisher: System
 ComponentConfiguration:
   DefaultConfiguration:
-    zone1Ip: "10.0.2.40"
+    zone1Ip: "<ZONE1_PRIVATE_IP>"
     accessControl:
       aws.greengrass.ipc.mqttproxy:
         com.example.ControlAgent:mqttproxy:1:

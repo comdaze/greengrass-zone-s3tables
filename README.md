@@ -119,8 +119,8 @@ greengrass-zone-deployment/
 
 | 角色 | Thing Name | EC2 | 私网 IP |
 |------|-----------|-----|---------|
-| 三区 | Zone3ProxyDevice | i-03d9983e96a339d52 (t3.large) | 10.0.1.235 |
-| 一区 | Zone1Core | i-00773c9b8cacfadf1 (t3.small) | 10.0.2.40 |
+| 三区 | Zone3ProxyDevice | <ZONE3_INSTANCE_ID> (t3.large) | <ZONE3_PRIVATE_IP> |
+| 一区 | Zone1Core | <ZONE1_INSTANCE_ID> (t3.small) | <ZONE1_PRIVATE_IP> |
 | Thing Group | Zone3Cores | — | — |
 
 ## 快速开始
@@ -145,7 +145,7 @@ sudo /greengrass/v2/bin/greengrass-cli deployment create \
 # 上传 artifact 到 S3 + 创建组件版本 + Thing Group 部署
 # 之后 TransferAgent → DeployAgent 全自动完成（仅 edge 组件会被转发到一区）
 aws greengrassv2 create-deployment \
-  --target-arn "arn:aws-cn:iot:cn-north-1:456370280007:thinggroup/Zone3Cores" \
+  --target-arn "arn:aws-cn:iot:cn-north-1:<ACCOUNT_ID>:thinggroup/Zone3Cores" \
   --components '{"com.example.Component1": {"componentVersion": "1.1.0"}}' \
   --region cn-north-1 --profile bjs
 ```
@@ -163,10 +163,10 @@ aws iot-data get-thing-shadow \
 
 ```bash
 # S3 原始数据文件数量
-aws s3 ls s3://windpower-raw-data-456370280007/raw/ --recursive --profile bjs --region cn-north-1 | wc -l
+aws s3 ls s3://windpower-raw-data-<ACCOUNT_ID>/raw/ --recursive --profile bjs --region cn-north-1 | wc -l
 
 # 最新上传的文件
-aws s3 ls s3://windpower-raw-data-456370280007/raw/ --recursive --profile bjs --region cn-north-1 | tail -5
+aws s3 ls s3://windpower-raw-data-<ACCOUNT_ID>/raw/ --recursive --profile bjs --region cn-north-1 | tail -5
 
 # Glue ETL 最近运行状态
 aws glue get-job-runs --job-name batch-etl-jsonl-to-iceberg --max-results 5 \
@@ -204,7 +204,7 @@ aws athena get-query-results --query-execution-id <query-id> \
 
 | 资源 | 名称 | 说明 |
 |------|------|------|
-| S3 Bucket | `windpower-raw-data-456370280007` | 批量管道：Parquet 原始数据（Hive 分区） |
+| S3 Bucket | `windpower-raw-data-<ACCOUNT_ID>` | 批量管道：Parquet 原始数据（Hive 分区） |
 | SQS Queue | S3 事件通知队列 | S3 PutObject → SQS → Lambda |
 | Lambda | `glue-batch-trigger` | SQS 触发，启动 Glue ETL（含冷却时间） |
 | Glue Job | `batch-etl-jsonl-to-iceberg` | Parquet → S3 Tables (Iceberg) |

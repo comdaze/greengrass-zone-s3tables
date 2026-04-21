@@ -62,8 +62,8 @@
 
 | 角色 | Thing Name | EC2 | 私网 IP |
 |------|-----------|-----|---------|
-| 三区 | Zone3ProxyDevice | t3.small | 10.0.1.235 |
-| 一区 | Zone1Core | t3.small | 10.0.2.40 |
+| 三区 | Zone3ProxyDevice | t3.small | <ZONE3_PRIVATE_IP> |
+| 一区 | Zone1Core | t3.small | <ZONE1_PRIVATE_IP> |
 | Thing Group | Zone3Cores | 三区部署目标 | — |
 
 ---
@@ -504,7 +504,7 @@ import time, os, subprocess, glob, shutil, json, re
 
 ARTIFACTS_DIR = '/greengrass/v2/packages/artifacts'
 RECIPES_DIR = '/greengrass/v2/packages/recipes'
-ZONE1_IP = '10.0.2.40'
+ZONE1_IP = '<ZONE1_PRIVATE_IP>'
 SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
 MARKER_DIR = '/tmp/transfer-markers'
 STAGE_DIR = '/tmp/transfer-stage'
@@ -1014,8 +1014,8 @@ aws iot-data get-thing-shadow \
 
 | 角色 | Thing Name | EC2 | 私网 IP |
 |------|-----------|-----|---------|
-| 三区 | Zone3ProxyDevice | i-03d9983e96a339d52 (t3.small) | 10.0.1.235 |
-| 一区 | Zone1Core | i-00773c9b8cacfadf1 (t3.small) | 10.0.2.40 |
+| 三区 | Zone3ProxyDevice | <ZONE3_INSTANCE_ID> (t3.small) | <ZONE3_PRIVATE_IP> |
+| 一区 | Zone1Core | <ZONE1_INSTANCE_ID> (t3.small) | <ZONE1_PRIVATE_IP> |
 
 ### 方案一验证 ✅
 

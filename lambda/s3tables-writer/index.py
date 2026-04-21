@@ -19,7 +19,7 @@ logger.setLevel(logging.INFO)
 REGION = os.environ.get("AWS_REGION", "cn-north-1")
 TABLE_BUCKET_ARN = os.environ.get(
     "TABLE_BUCKET_ARN",
-    "arn:aws-cn:s3tables:cn-north-1:456370280007:bucket/windpower-data",
+    "arn:aws-cn:s3tables:cn-north-1:<ACCOUNT_ID>:bucket/windpower-data",
 )
 NAMESPACE = os.environ.get("NAMESPACE", "telemetry")
 

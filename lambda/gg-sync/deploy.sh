@@ -38,7 +38,7 @@ else
 fi
 
 # 更新内联策略（替换 account ID）
-sed "s/456370280007/$ACCOUNT_ID/g" "$SCRIPT_DIR/policy.json" > /tmp/gg-sync-policy.json
+sed "s/<ACCOUNT_ID>/$ACCOUNT_ID/g" "$SCRIPT_DIR/policy.json" > /tmp/gg-sync-policy.json
 aws iam put-role-policy \
     --role-name "$ROLE_NAME" \
     --policy-name GGSyncPolicy \

@@ -5,7 +5,7 @@ import glob
 import shutil
 
 ARTIFACTS_DIR = '/greengrass/v2/packages/artifacts'
-ZONE1_IP = '10.0.2.40'
+ZONE1_IP = '<ZONE1_PRIVATE_IP>'
 SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
 MARKER_DIR = '/tmp/transfer-markers'
 STAGE_DIR = '/tmp/transfer-stage'

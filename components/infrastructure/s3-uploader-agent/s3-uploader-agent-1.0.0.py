@@ -22,8 +22,8 @@ import pyarrow.parquet as pq
 
 # ─── 配置 ───
 GG_ZONE = os.environ.get("GG_ZONE", "")
-ZONE1_IP = os.environ.get("ZONE1_IP", "10.0.2.40")
-S3_BUCKET = os.environ.get("S3_BUCKET", "windpower-raw-data-456370280007")
+ZONE1_IP = os.environ.get("ZONE1_IP", "<ZONE1_PRIVATE_IP>")
+S3_BUCKET = os.environ.get("S3_BUCKET", "windpower-raw-data-<ACCOUNT_ID>")
 SSH_KEY = "/home/ec2-user/.ssh/zone3_to_zone1"
 SSH_USER = "ec2-user"
 OUTBOX_DIR = "/tmp/data-outbox"

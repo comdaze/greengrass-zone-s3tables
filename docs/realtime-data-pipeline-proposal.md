@@ -1144,22 +1144,22 @@ WindpowerSimulator 同时部署到 Zone1 和 Zone3，通过 `GG_ZONE` 区分行�
 
 ```bash
 # 创建 Athena 查询结果 S3 存储桶
-aws s3 mb s3://aws-athena-query-results-456370280007-cn-north-1 --region cn-north-1
+aws s3 mb s3://aws-athena-query-results-<ACCOUNT_ID>-cn-north-1 --region cn-north-1
 
 # 配置 Athena Workgroup 输出位置
 aws athena update-work-group --work-group primary --region cn-north-1 \
   --configuration-updates '{
     "ResultConfigurationUpdates": {
-      "OutputLocation": "s3://aws-athena-query-results-456370280007-cn-north-1/"
+      "OutputLocation": "s3://aws-athena-query-results-<ACCOUNT_ID>-cn-north-1/"
     }
   }'
 
 # 授权 IAM 用户访问 S3 Tables（Lake Formation）
 for TABLE in turbine_telemetry ess_telemetry grid_telemetry; do
   aws lakeformation grant-permissions --region cn-north-1 \
-    --principal '{"DataLakePrincipalIdentifier":"arn:aws-cn:iam::456370280007:user/sean-bjs"}' \
+    --principal '{"DataLakePrincipalIdentifier":"arn:aws-cn:iam::<ACCOUNT_ID>:user/<IAM_USER>"}' \
     --permissions SELECT DESCRIBE \
-    --resource "{\"Table\":{\"CatalogId\":\"456370280007:s3tablescatalog/windpower-data\",\"DatabaseName\":\"telemetry\",\"Name\":\"$TABLE\"}}"
+    --resource "{\"Table\":{\"CatalogId\":\"<ACCOUNT_ID>:s3tablescatalog/windpower-data\",\"DatabaseName\":\"telemetry\",\"Name\":\"$TABLE\"}}"
 done
 ```
 
@@ -1309,7 +1309,7 @@ FROM "s3tablescatalog/windpower-data".telemetry.ess_telemetry
 ```bash
 # 1. 创建 SNS Topic
 aws sns create-topic --name windpower-alarms --region cn-north-1
-# → arn:aws-cn:sns:cn-north-1:456370280007:windpower-alarms
+# → arn:aws-cn:sns:cn-north-1:<ACCOUNT_ID>:windpower-alarms
 
 # 2. 创建 IAM Role
 aws iam create-role --role-name role_lambda_alarm_processor \
@@ -1328,9 +1328,9 @@ aws iam put-role-policy --role-name role_lambda_alarm_processor \
     "Version": "2012-10-17",
     "Statement": [
       {"Effect": "Allow", "Action": "sns:Publish",
-       "Resource": "arn:aws-cn:sns:cn-north-1:456370280007:windpower-alarms"},
+       "Resource": "arn:aws-cn:sns:cn-north-1:<ACCOUNT_ID>:windpower-alarms"},
       {"Effect": "Allow", "Action": ["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],
-       "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"}
+       "Resource": "arn:aws-cn:logs:cn-north-1:<ACCOUNT_ID>:*"}
     ]
   }'
 
@@ -1340,7 +1340,7 @@ aws lambda create-function \
   --function-name alarm-processor \
   --runtime python3.12 \
   --handler index.lambda_handler \
-  --role arn:aws-cn:iam::456370280007:role/role_lambda_alarm_processor \
+  --role arn:aws-cn:iam::<ACCOUNT_ID>:role/role_lambda_alarm_processor \
   --zip-file fileb:///tmp/alarm-processor.zip \
   --timeout 30 --memory-size 128 --region cn-north-1
 
@@ -1348,12 +1348,12 @@ aws lambda create-function \
 aws lambda add-permission --function-name alarm-processor \
   --statement-id iot-rule-invoke --action lambda:InvokeFunction \
   --principal iot.amazonaws.com \
-  --source-arn "arn:aws-cn:iot:cn-north-1:456370280007:rule/rule_alarm_processor"
+  --source-arn "arn:aws-cn:iot:cn-north-1:<ACCOUNT_ID>:rule/rule_alarm_processor"
 
 aws iot create-topic-rule --rule-name rule_alarm_processor \
   --topic-rule-payload '{
     "sql": "SELECT * FROM '\''windpower/site/+/+/+/telemetry'\''",
-    "actions": [{"lambda": {"functionArn": "arn:aws-cn:lambda:cn-north-1:456370280007:function:alarm-processor"}}],
+    "actions": [{"lambda": {"functionArn": "arn:aws-cn:lambda:cn-north-1:<ACCOUNT_ID>:function:alarm-processor"}}],
     "ruleDisabled": false
   }'
 ```
@@ -1387,9 +1387,9 @@ aws iam put-role-policy --role-name role_lambda_ess_dispatch \
     "Version": "2012-10-17",
     "Statement": [
       {"Effect": "Allow", "Action": "iot:Publish",
-       "Resource": "arn:aws-cn:iot:cn-north-1:456370280007:topic/windpower/site/*/ess/*/control"},
+       "Resource": "arn:aws-cn:iot:cn-north-1:<ACCOUNT_ID>:topic/windpower/site/*/ess/*/control"},
       {"Effect": "Allow", "Action": ["logs:CreateLogGroup","logs:CreateLogStream","logs:PutLogEvents"],
-       "Resource": "arn:aws-cn:logs:cn-north-1:456370280007:*"}
+       "Resource": "arn:aws-cn:logs:cn-north-1:<ACCOUNT_ID>:*"}
     ]
   }'
 
@@ -1399,7 +1399,7 @@ aws lambda create-function \
   --function-name ess-auto-dispatch \
   --runtime python3.12 \
   --handler index.lambda_handler \
-  --role arn:aws-cn:iam::456370280007:role/role_lambda_ess_dispatch \
+  --role arn:aws-cn:iam::<ACCOUNT_ID>:role/role_lambda_ess_dispatch \
   --zip-file fileb:///tmp/ess-auto-dispatch.zip \
   --timeout 30 --memory-size 128 --region cn-north-1
 
@@ -1410,10 +1410,10 @@ aws events put-rule --name rule_ess_auto_dispatch \
 aws lambda add-permission --function-name ess-auto-dispatch \
   --statement-id eventbridge-invoke --action lambda:InvokeFunction \
   --principal events.amazonaws.com \
-  --source-arn "arn:aws-cn:events:cn-north-1:456370280007:rule/rule_ess_auto_dispatch"
+  --source-arn "arn:aws-cn:events:cn-north-1:<ACCOUNT_ID>:rule/rule_ess_auto_dispatch"
 
 aws events put-targets --rule rule_ess_auto_dispatch \
-  --targets '[{"Id":"ess-auto-dispatch-target","Arn":"arn:aws-cn:lambda:cn-north-1:456370280007:function:ess-auto-dispatch"}]'
+  --targets '[{"Id":"ess-auto-dispatch-target","Arn":"arn:aws-cn:lambda:cn-north-1:<ACCOUNT_ID>:function:ess-auto-dispatch"}]'
 ```
 
 #### 8.2.2 代码逻辑
@@ -1456,7 +1456,7 @@ AWS_PROFILE=bjs nohup python3 scripts/windpower-simulator.py --publish &
 
 ```bash
 # IAM 用户需要 IoT publish 权限
-aws iam put-user-policy --user-name sean-bjs \
+aws iam put-user-policy --user-name <IAM_USER> \
   --policy-name policy_iot_publish_simulator \
   --policy-document '{
     "Version": "2012-10-17",
