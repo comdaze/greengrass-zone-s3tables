@@ -276,23 +276,15 @@ aws iot-data get-thing-shadow \
 ┌─────────────────────────────────────────────────────────────────┐
 │                         AWS 云端                                 │
 │                                                                 │
-│  ┌──────────────────┐    ┌──────────────────┐                   │
-│  │ IoT Rule         │───→│ StatusLambda     │                   │
-│  │                  │    │                  │                   │
-│  │ SELECT * FROM    │    │ 解析状态消息      │                   │
-│  │ 'greengrass/     │    │ 写入 Thing Shadow │                   │
-│  │  inner-zone/     │    └────────┬─────────┘                   │
-│  │  deploy-status'  │             │                              │
-│  └──────────────────┘             ↓                              │
 │                           ┌───────────────┐                      │
 │                           │ IoT Core      │                      │
-│                           │ InnerZone     │                      │
+│                           │ Zone1Core     │                      │
 │                           │ Thing Shadow  │                      │
 │                           └───────────────┘                      │
 │                                  ↑                               │
-│                                  │ MQTT Publish                  │
-│                                  │ 'greengrass/inner-zone/       │
-│                                  │  deploy-status'               │
+│                                  │ IPC 直写（v1.6.0）             │
+│                                  │ $aws/things/Zone1Core/        │
+│                                  │   shadow/update               │
 └──────────────────────────────────┼──────────────────────────────┘
                                    │
 ┌──────────────────────────────────┼──────────────────────────────┐
@@ -366,14 +358,9 @@ aws iot-data get-thing-shadow \
           │
           │ 等待下次轮询 (5s)
           ↓
-[三区]  TransferAgent SSH 读取 status.json ← 新增
+[三区]  TransferAgent SSH 读取 status.json
           │
-[三区]  MQTT 发布到 greengrass/inner-zone/deploy-status ← 新增
-          │
-          ↓
-[云端]  IoT Rule 触发 StatusLambda ← 新增
-          │
-[云端]  更新 InnerZoneDevice Thing Shadow ← 新增
+[三区]  IPC 直写 Zone1Core Thing Shadow（v1.6.0，无需云端 Lambda）
           │
           ↓
 [云端]  运维查询 Shadow → 看到一区真实状态 ✅
@@ -382,9 +369,7 @@ aws iot-data get-thing-shadow \
 
 [三区]  TransferAgent SSH 执行 greengrass-cli component list
           │
-[三区]  解析组件列表 → MQTT 发布 fullInventory 消息
-          │
-[云端]  StatusLambda 全量更新 Shadow（含已删除组件清理）
+[三区]  解析组件列表 → IPC 直写 Shadow（含已删除组件 null 清理）
 ```
 
 ### 4.4 实现代码
@@ -497,7 +482,7 @@ while True:
 
 #### 4.4.2 三区 TransferAgent（v1.5.1 完整实现）
 
-实际部署的 TransferAgent v1.5.1 包含正向组件传输（仅 edge 组件）、反向状态同步、全量盘点三大功能：
+实际部署的 TransferAgent v1.6.0 包含正向组件传输（仅 edge 组件）、反向状态同步（IPC 直写 Shadow）、全量盘点三大功能：
 
 ```python
 import time, os, subprocess, glob, shutil, json, re
@@ -508,8 +493,8 @@ ZONE1_IP = '<ZONE1_PRIVATE_IP>'
 SSH_KEY = '/home/ec2-user/.ssh/zone3_to_zone1'
 MARKER_DIR = '/tmp/transfer-markers'
 STAGE_DIR = '/tmp/transfer-stage'
-MQTT_TOPIC = 'greengrass/inner-zone/deploy-status'
-LOG = '[Zone3TransferAgent v1.5.1]'
+SHADOW_TOPIC = '$aws/things/Zone1Core/shadow/update'
+LOG = '[Zone3TransferAgent v1.6.0]'
 INVENTORY_INTERVAL = 12  # every 12 loops (60s) do a full inventory sync
 
 # Gateway-only 组件，不转发到一区
@@ -733,23 +718,25 @@ ComponentConfiguration:
     accessControl:
       aws.greengrass.ipc.mqttproxy:
         com.example.Zone3TransferAgent:mqttproxy:1:
-          policyDescription: Allow publishing deploy status to cloud
+          policyDescription: Allow publish to Zone1Core shadow
           operations:
             - aws.greengrass#PublishToIoTCore
           resources:
-            - greengrass/inner-zone/deploy-status
+            - $aws/things/Zone1Core/shadow/update
 Manifests:
   - Platform:
       os: linux
     Lifecycle:
-      Run: python3 -u {artifacts:path}/zone3-transfer-agent-1.5.1.py
+      Run: python3 -u {artifacts:path}/zone3-transfer-agent-1.6.0.py
     Artifacts:
-      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone3TransferAgent/1.5.1/zone3-transfer-agent-1.5.1.py
+      - URI: s3://iec104-greengrass-components-1769048317/com.example.Zone3TransferAgent/1.6.0/zone3-transfer-agent-1.6.0.py
 ```
 
-#### 4.4.4 云端 StatusLambda（当前部署版本，含 fullInventory 支持）
+#### 4.4.4 云端 StatusLambda（已废弃，v1.6.0 改为 IPC 直写 Shadow）
 
-当前部署的 `lambda/gg-status/index.py` 处理两种消息类型：部署事件状态 + 全量盘点：
+> **注意**：TransferAgent v1.6.0 通过 Greengrass IPC 直接写入 Zone1Core Thing Shadow，不再需要 StatusLambda 和 IoT Rule。以下代码仅供参考。
+
+原 `lambda/gg-status/index.py` 处理两种消息类型：部署事件状态 + 全量盘点：
 
 ```python
 import json
@@ -841,36 +828,9 @@ def lambda_handler(event, context):
     return {"statusCode": 200, "mode": "deploy_status", "updated": len(statuses)}
 ```
 
-#### 4.4.5 IoT Rule
+#### 4.4.5 IoT Rule（已废弃）
 
-```sql
--- Rule Query
-SELECT * FROM 'greengrass/inner-zone/deploy-status'
-
--- Action: 触发 StatusLambda
-```
-
-CDK 实现：
-
-```typescript
-import * as iot from 'aws-cdk-lib/aws-iot';
-
-// IoT Rule
-new iot.CfnTopicRule(this, 'InnerZoneStatusRule', {
-  topicRulePayload: {
-    sql: "SELECT * FROM 'greengrass/inner-zone/deploy-status'",
-    actions: [{
-      lambda: { functionArn: statusLambda.functionArn }
-    }],
-    ruleDisabled: false,
-  },
-});
-
-// 允许 IoT Rule 调用 Lambda
-statusLambda.addPermission('IoTInvoke', {
-  principal: new iam.ServicePrincipal('iot.amazonaws.com'),
-});
-```
+> **注意**：TransferAgent v1.6.0 通过 IPC 直写 Shadow，不再需要 IoT Rule 触发 StatusLambda。云端 IoT Rule `gg_inner_zone_deploy_status` 和 Lambda `gg-zone-status` 可安全删除。
 
 ### 4.5 查询一区真实状态
 
@@ -909,9 +869,9 @@ aws iot-data get-thing-shadow \
 | **准确性** | ⚠️ 推断（三区=一区） | ✅ 一区真实状态 |
 | **故障感知** | ❌ 一区失败不可见 | ✅ 能看到 FAILED + 错误原因 |
 | **延迟** | 5 分钟（EventBridge 周期） | 5~10s（TransferAgent 轮询间隔 5s） |
-| **改动范围** | 新增 1 个 Lambda + EventBridge | DeployAgent v1.5.0 + TransferAgent v1.5.1 + StatusLambda + IoT Rule |
+| **改动范围** | 新增 1 个 Lambda + EventBridge | DeployAgent v1.5.0 + TransferAgent v1.6.0（IPC 直写 Shadow） |
 | **新增代码量** | ~30 行 | ~300 行（含全量盘点、IPC 单例、批量部署） |
-| **新增 AWS 资源** | Lambda, EventBridge Rule | Lambda, IoT Rule |
+| **新增 AWS 资源** | Lambda, EventBridge Rule | 无（v1.6.0 IPC 直写，不需要云端 Lambda/IoT Rule） |
 | **运维复杂度** | 低 | 中（多了 SSH 反向读取链路） |
 | **月度成本** | ~¥0（Lambda 免费额度内） | ~¥0（Lambda + IoT Rule 免费额度内） |
 
@@ -988,15 +948,15 @@ aws iot-data get-thing-shadow \
 ### 方案二（在方案一基础上）
 
 - [x] 修改 DeployAgent v1.5.0：部署后写 status.json + chmod 666 + 批量部署
-- [x] 修改 TransferAgent v1.5.1：反向读取 + MQTT 发布 + sudo rm cleanup + IPC 单例 + 全量盘点同步 + Zone 过滤
-- [x] 更新 TransferAgent Recipe：添加 MQTT 发布权限
-- [x] 编写 StatusLambda 函数（`lambda/gg-status/index.py`）
-- [x] 创建 IoT Rule（`gg_inner_zone_deploy_status`）
+- [x] 修改 TransferAgent v1.6.0：反向读取 + IPC 直写 Shadow + sudo rm cleanup + IPC 单例 + 全量盘点同步 + Zone 过滤
+- [x] 更新 TransferAgent Recipe：添加 Shadow publish 权限（`$aws/things/Zone1Core/shadow/update`）
+- [x] ~~编写 StatusLambda 函数~~ → v1.6.0 已废弃，IPC 直写 Shadow 无需云端 Lambda
+- [x] ~~创建 IoT Rule~~ → v1.6.0 已废弃，IPC 直写 Shadow 无需 IoT Rule
 - [x] 端到端测试：Component1 v1.1.0 部署 → 传输 → 一区部署 → 状态回传 → Shadow 更新
 - [ ] 测试失败场景：一区部署失败时 Shadow 显示 FAILED
 - [x] 全量盘点同步：TransferAgent v1.5.1 每 60 秒 SSH 执行 greengrass-cli 获取完整组件列表
-- [x] StatusLambda 增强：处理 fullInventory 消息类型（全量替换 + 已删除组件清理）
-- [x] Zone 过滤：TransferAgent v1.5.1 仅转发 edge 组件，跳过 gateway-only 组件（TransferAgent、DataCollectorAgent、S3UploaderAgent）
+- [x] 全量盘点直写 Shadow：TransferAgent v1.6.0 本地 `_last_inventory` 缓存 diff 已删除组件（设为 null）
+- [x] Zone 过滤：TransferAgent v1.6.0 仅转发 edge 组件，跳过 gateway-only 组件（TransferAgent、DataCollectorAgent、S3UploaderAgent、ControlAgent）
 
 ### 部署注意事项
 
@@ -1026,10 +986,10 @@ aws iot-data get-thing-shadow \
 
 ### 方案二验证 ✅
 
-1. 部署 DeployAgent v1.5.0 到一区、TransferAgent v1.5.1 到三区
-2. 部署 StatusLambda `gg-zone-status` + IoT Rule `gg_inner_zone_deploy_status`
-3. 手动在一区写入 status.json → TransferAgent SSH 读取 → MQTT 上报 → Shadow 更新
-4. Shadow 中 Component2 显示 syncSource: `real_inner_zone_report`
+1. 部署 DeployAgent v1.5.0 到一区、TransferAgent v1.6.0 到三区
+2. v1.6.0 IPC 直写 Shadow，无需 StatusLambda 和 IoT Rule
+3. TransferAgent SSH 读取一区 status.json → IPC 直写 Zone1Core Shadow
+4. Shadow 中组件显示 syncSource: `real_inner_zone_report`
 
 ### 端到端全链路验证 ✅
 
@@ -1040,8 +1000,7 @@ aws iot-data get-thing-shadow \
 09:46  三区 Greengrass 接收，TransferAgent 检测到新组件
 09:48:22  TransferAgent SCP 传输到一区 → SUCCESS
 09:48:19  一区 DeployAgent 部署完成 → 写 status.json
-09:48:23  TransferAgent SSH 读取状态 → MQTT 上报云端
-09:48:23  IoT Rule → StatusLambda → Zone1Core Thing Shadow 更新
+09:48:23  TransferAgent SSH 读取状态 → IPC 直写 Zone1Core Shadow
 ```
 
 最终 Shadow 状态：

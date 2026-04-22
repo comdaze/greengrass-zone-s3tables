@@ -33,8 +33,8 @@ greengrass-zone-deployment/
 │       ├── windpower-simulator/       # 一区：风电场站数据模拟器
 │       └── ping-test/                 # 测试组件
 ├── lambda/
-│   ├── gg-sync/                       # 方案一：云端镜像同步 Lambda
-│   ├── gg-status/                     # 方案二：真实状态回传 Lambda（含全量盘点）
+│   ├── gg-sync/                       # 方案一：云端镜像同步 Lambda（备用）
+│   ├── gg-status/                     # 方案二（已废弃）：v1.6.0 改为 IPC 直写 Shadow
 │   ├── s3tables-writer/               # 实时管道：PyIceberg 写入 S3 Tables
 │   ├── glue-batch-trigger/            # 批量管道：SQS → 触发 Glue ETL
 │   ├── alarm-processor/               # 场站告警处理 Lambda
@@ -68,8 +68,8 @@ greengrass-zone-deployment/
 │  └────────────────────────────────────────────────────────────────┘   │
 │  Athena (SQL查询) ──→ QuickSight (仪表盘/地图)                         │
 │                                                                        │
-│  EventBridge ──→ SyncLambda ──→ Zone1Core Shadow                       │
-│  IoT Rule ──→ StatusLambda ──→ Zone1Core Shadow                        │
+│  TransferAgent ──→ IPC 直写 Zone1Core Shadow（v1.6.0 无需云端 Lambda）  │
+│  EventBridge ──→ SyncLambda ──→ Zone1Core Shadow（方案一备用）          │
 │  IoT Rule ──→ AlarmLambda ──→ SNS 告警通知                             │
 │  EventBridge ──→ ESSDispatchLambda ──→ 储能调度指令                     │
 └────────────────────────────────────────────────────────────────────────┘
@@ -80,10 +80,10 @@ greengrass-zone-deployment/
 │              三区 (联网, t3.large)                                       │
 │                                                                        │
 │  Greengrass Core (Zone3ProxyDevice)                                    │
-│  ├── TransferAgent v1.5.1: 检测新组件 → Zone过滤 → SCP 到一区          │
+│  ├── TransferAgent v1.6.0: 检测新组件 → Zone过滤 → SCP 到一区          │
 │  │   ├── 正向: 仅转发 edge 组件（跳过 gateway-only）                    │
-│  │   ├── 反向: SSH 读一区部署状态 → MQTT 上报云端                       │
-│  │   └── 盘点: 每 60s SSH greengrass-cli → 全量组件清单上报             │
+│  │   ├── 反向: SSH 读一区部署状态 → IPC 直写 Zone1Core Shadow           │
+│  │   └── 盘点: 每 60s SSH greengrass-cli → 全量盘点直写 Shadow          │
 │  ├── DataCollectorAgent: SSH 读一区数据 → MQTT 发布到 IoT Core          │
 │  ├── S3UploaderAgent: SSH 读一区 outbox → Parquet → 上传 S3             │
 │  ├── ControlAgent: 订阅 IoT Core 控制指令 → SSH 转发到一区              │
@@ -194,10 +194,11 @@ aws athena get-query-results --query-execution-id <query-id> \
 
 | 资源 | 名称 | 说明 |
 |------|------|------|
-| Lambda | `gg-zone-sync` | 方案一：镜像三区状态到一区 Shadow |
-| Lambda | `gg-zone-status` | 方案二：接收真实状态 + 全量盘点，更新 Shadow |
-| EventBridge Rule | `gg-zone-sync-schedule` | 每 5 分钟触发 gg-zone-sync |
-| IoT Rule | `gg_inner_zone_deploy_status` | 监听 MQTT deploy-status topic |
+| TransferAgent v1.6.0 | IPC 直写 Shadow | 部署状态 + 全量盘点直接写 `$aws/things/Zone1Core/shadow/update` |
+| Lambda | `gg-zone-sync` | 方案一（备用）：镜像三区状态到一区 Shadow |
+| EventBridge Rule | `gg-zone-sync-schedule` | 每 5 分钟触发 gg-zone-sync（备用） |
+| ~~Lambda~~ | ~~`gg-zone-status`~~ | ~~方案二：已废弃，v1.6.0 不再需要~~ |
+| ~~IoT Rule~~ | ~~`gg_inner_zone_deploy_status`~~ | ~~已废弃，v1.6.0 不再需要~~ |
 | Thing Shadow | `Zone1Core` | 存储一区组件状态 |
 
 ### 数据管道
@@ -214,14 +215,16 @@ aws athena get-query-results --query-execution-id <query-id> \
 
 ## 状态同步说明
 
-Shadow 中两套方案数据共存，通过 `syncSource` 字段区分：
+TransferAgent v1.6.0 通过 Greengrass IPC 直接写入 Zone1Core Thing Shadow（`$aws/things/Zone1Core/shadow/update`），无需 IoT Rule 和 StatusLambda 中转。
+
+Shadow 数据通过 `syncSource` 字段区分来源：
 
 | syncSource | 含义 | 准确性 |
 |-----------|------|--------|
-| `mirrored_from_zone3` | 方案一：从三区镜像，推断一区状态 | 假设三区=一区 |
-| `real_inner_zone_report` | 方案二：一区真实上报 | 反映真实部署结果 |
+| `mirrored_from_zone3` | 方案一（备用）：从三区镜像，推断一区状态 | 假设三区=一区 |
+| `real_inner_zone_report` | TransferAgent v1.6.0 IPC 直写 | 反映一区真实部署结果 |
 
-方案二数据会覆盖方案一（同一组件以真实状态为准）。StatusLambda 支持增量状态更新和全量盘点（fullInventory）两种消息类型。
+TransferAgent 支持部署事件状态（增量合并）和全量盘点（每 60s，含已删除组件清理）两种同步模式。
 
 ## 故障排查
 
