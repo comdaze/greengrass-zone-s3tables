@@ -68,7 +68,7 @@ greengrass-zone-deployment/
 │  └────────────────────────────────────────────────────────────────┘   │
 │  Athena (SQL查询) ──→ QuickSight (仪表盘/地图)                         │
 │                                                                        │
-│  TransferAgent ──→ IPC 直写 Zone1Core Shadow（v1.6.0 无需云端 Lambda）  │
+│  Zone1Core Thing Shadow ←── TransferAgent IPC 直写（v1.6.0 无需 Lambda）│
 │  EventBridge ──→ SyncLambda ──→ Zone1Core Shadow（方案一备用）          │
 │  IoT Rule ──→ AlarmLambda ──→ SNS 告警通知                             │
 │  EventBridge ──→ ESSDispatchLambda ──→ 储能调度指令                     │
@@ -194,7 +194,6 @@ aws athena get-query-results --query-execution-id <query-id> \
 
 | 资源 | 名称 | 说明 |
 |------|------|------|
-| TransferAgent v1.6.0 | IPC 直写 Shadow | 部署状态 + 全量盘点直接写 `$aws/things/Zone1Core/shadow/update` |
 | Lambda | `gg-zone-sync` | 方案一（备用）：镜像三区状态到一区 Shadow |
 | EventBridge Rule | `gg-zone-sync-schedule` | 每 5 分钟触发 gg-zone-sync（备用） |
 | ~~Lambda~~ | ~~`gg-zone-status`~~ | ~~方案二：已废弃，v1.6.0 不再需要~~ |
@@ -241,8 +240,8 @@ TransferAgent 支持部署事件状态（增量合并）和全量盘点（每 60
 ```bash
 # 查看日志
 sudo tail -100 /greengrass/v2/logs/greengrass.log
-sudo tail -50 /greengrass/v2/logs/com.example.TransferAgent.log
-sudo tail -50 /greengrass/v2/logs/com.example.DeployAgent.log
+sudo tail -50 /greengrass/v2/logs/com.example.Zone3TransferAgent.log
+sudo tail -50 /greengrass/v2/logs/com.example.Zone1DeployAgent.log
 sudo tail -50 /greengrass/v2/logs/com.example.S3UploaderAgent.log
 ```
 
